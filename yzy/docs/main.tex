@@ -1,0 +1,1635 @@
+%!TeX program = xelatex
+% course_report build: 2026-06-16 (minipage subfigures, no subfigure env)
+\documentclass{SYSUReport}
+
+% 消除 fancyhdr 页眉高度警告
+\setlength{\headheight}{15pt}
+\usepackage{longtable}
+\usepackage{array}
+\graphicspath{{figures/}}
+
+% ========== 封面信息（请按小组实际情况修改）==========
+\headl{多模态大模型原理与应用}
+\headc{VisualFix 课程大作业报告}
+\headr{中山大学}
+\lessonTitle{多模态大模型原理与应用（2026春季）}
+\reportTitle{VisualFix：基于微调 VLM 的前端\\视觉缺陷诊断与修复系统}
+\stuname{杨正宇 \quad 余鑫 \quad 张博然}
+\stuid{23336285 \quad 23336293 \quad 23336300}
+\inst{计算机学院}
+\major{计算机科学与技术}
+\date{2026年6月}
+
+\begin{document}
+
+\cover
+\thispagestyle{empty}
+\clearpage
+
+% ========== 摘要 ==========
+\begin{abstract}
+\textbf{VisualFix} 是一个基于多模态大模型的细粒度前端视觉 Debug Agent：以网页截图与对应源代码为输入，模拟开发者「看图 $\to$ 定位 $\to$ 最小化修复」的流程。与像素级回归测试（无语义）、端到端 UI 重写（非最小补丁）、以及 GALA/GUIRepair 等仓库级多模态 APR（定位粒度多为文件/函数级）不同，本项目将定位粒度推进到 \textbf{CSS 属性级}，并通过颜色编码 DOM 层级遍历等\textbf{确定性溯源}降低跨模态映射幻觉。
+
+我们按开题设计实现并对比两套方案：\textbf{方案 A（端到端）}由微调 VLM 一步输出补丁，作为对照基线；\textbf{方案 B（Pipeline）}将分层定位与最小化修复解耦，并在 \texttt{yx} 仓库实现推理时闭环验证与 React 调试界面（第~\ref{sec:system_impl} 节）。全部训练/评测数据及其 Playwright 渲染见第~\ref{sec:dataset} 节，含 \texttt{dataset-b2/b3} 与方案 A 训练集。
+
+方案 A 表明：验证交叉熵最优约 \textbf{1.503}，但 \textbf{strict 为 0}，视觉消融中替换无关截图后输出\textbf{完全一致}。方案 B 模块 2 \texttt{vision\_only\_no\_type} 在 validation 上 \textbf{strict 41.0\%}（部署峰值 45\%@1500）；模块 3 \textbf{B3-v3} 达 \textbf{57.5\%}（test 60\%）。L1 联合 strict 为 \textbf{19.5\%}；7B QLoRA 稳定优于 DashScope API（B3 为数量级差距）。
+
+在 Playwright 全链路系统评测（L2）上，于 \texttt{dataset-a\_test} 分层随机 200 条测得 Fix Rate@1/5/10 为 \textbf{4.5\% / 10.0\% / 17.0\%}，显著低于 L1 外推，说明\textbf{模块级 strict 不等于系统级可修复率}。Qwen API 端到端（$n{=}200$）Fix Rate 为 \textbf{4.0\%}，与本地 Pipeline@$K{=}1$ 同量级。我们\textbf{放弃以 eval\_loss 选模}，以生成式 strict 与 Fix Rate@$K$ 作为 L1/L2 主指标（第~\ref{sec:strict_eval_design}、\ref{sec:ablation_rq} 节）。
+
+\noindent\textbf{项目规模概要：}累计 \textbf{40+} 项独立实验任务、\textbf{8+} 轮 QLoRA 训练迭代、\textbf{10 万+} 条结构化训练样本、L2 系统评测 \textbf{1000+} runs（含 C2 全量 600 runs）；实现 \texttt{yzy}+\texttt{yx}+\texttt{yx\_ablation} 三仓库与 \textbf{30+} 评测/分析脚本。完整清单见附录~\ref{app:experiment_inventory}。
+
+\noindent\textbf{关键词：}VisualFix；视觉语言模型；Qwen2.5-VL；CSS 视觉缺陷；程序化数据；视觉消融
+\end{abstract}
+\clearpage
+
+\pagenumbering{Roman}
+\setcounter{page}{1}
+\tableofcontents
+\clearpage
+
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+% ============================================================
+\section{引言}
+% ============================================================
+
+\subsection{项目简介}
+
+本项目提出 \textbf{VisualFix}：基于微调视觉语言模型（VLM）的前端视觉缺陷诊断与修复系统。系统以错误页面截图、参考截图与对应 HTML/CSS 源码为输入，自动完成视觉缺陷的类型判断、代码溯源与\textbf{最小化 CSS 补丁}生成，对应课程「网页多模态 Agent / 界面理解」方向。
+
+开题阶段将现有方案归纳为三类~\cite{si2024design2code,liu2026gala}：（1）\textbf{像素级回归}（Pixelmatch、Percy 等）能发现「哪里变了」，但不理解语义、无法给修复建议；（2）\textbf{端到端 UI 生成}（Design2Code、UI2CODEN 等）从截图生成或重写整页代码，难以集成且违反最小修改原则；（3）\textbf{多模态 APR}（GALA、GUIRepair 等）将视觉引入定位与修复，但粒度多在文件/函数级。VisualFix 的核心差异在于：将定位推进到 \textbf{CSS 属性级}，并用\textbf{确定性工程}（DOM 坐标、颜色编码查表）完成从视觉区域到代码行的映射，构建可解释、可评测的推理链。
+
+\subsection{应用背景}
+
+视觉缺陷（布局错位、样式异常、尺寸失调、层叠错误等）通常不触发功能测试失败，却严重影响用户体验。开发者需在「肉眼比对渲染 $\to$ 定位样式 $\to$ 调试 $\to$ 再检查」中循环，自动化程度低。VLM 在 GUI grounding~\cite{cheng2024seeclick,park2025rvlm} 与视觉异常检测~\cite{macklon2025} 上已展现能力；VisualFix 将其聚焦到\textbf{单页面 CSS}这一更窄、但需要属性级推理的场景。
+
+\subsection{本报告与开题的关系}
+
+本报告为 VisualFix 项目的\textbf{期末结题报告}，在开题双方案架构与五组研究问题（RQ）框架下，系统汇报数据构建、模型训练、系统实现与分层评测的完整过程与结果。正文侧重方法脉络与核心发现；实验细目、开题对照与工程交付物索引置于附录，便于复现与核查。报告沿用开题中的双方案架构、数据构造思路与 RQ 框架，排版采用中山大学 SYSU 课程 LaTeX 模板（\textbf{未沿用}开题误用的版式文件）。与开题的差异对照见附录~\ref{app:proposal_vs_final}；全量实验索引见附录~\ref{app:experiment_inventory}。
+
+\subsection{当前阶段贡献}
+
+\begin{enumerate}
+    \item 完成开题所规划的\textbf{方案 A} QLoRA 训练与部署（4 万训练 / 1 万验证 Parquet，见第~\ref{sec:dataset} 节）；
+    \item 实现 strict 评测、分解指标与\textbf{视觉消融}，初步回应 RQ2（端到端 vs Pipeline 动机）与 RQ5（模型直接猜代码 vs 确定性溯源的必要性）；
+    \item 完成方案 B \textbf{模块 2} 在 \texttt{dataset-b2} 上的 QLoRA 训练、\texttt{eval\_b2\_strict\_acc} 评测、错例分析与 prompt 消融（第~\ref{sec:pipeline} 节）；
+    \item 完成方案 B \textbf{模块 3} B3-v0 微调（约 9.9 万训练条）、生成式评测、step 300 错例分析与双机 \texttt{slot\_2/3} 部署（第~\ref{sec:b3} 节）；
+    \item L1 消融表明 7B QLoRA \textbf{优于}通用 API（表~\ref{tab:api_vs_qlora}），B3 生产 prompt 经 $n{=}200$ 对照验证（表~\ref{tab:b3_prompt_ablation}）；
+    \item 完成 \texttt{dataset-b2/b3} 及全部配套数据处理与 Playwright 渲染（第~\ref{sec:dataset} 节）；
+    \item 实现 \texttt{yx} 完整 Pipeline、模型池、流式 API 与 React 前端（第~\ref{sec:system_impl} 节）；
+    \item 完成 L2 Fix Rate@$K$ 批评估（C2，$n{=}200$，$K{=}1,5,10$）：\textbf{4.5\% / 10.0\% / 17.0\%}；A1 API 端到端 \textbf{4.0\%}；A2/C3 系统对比\textbf{进行中}。
+\end{enumerate}
+
+% ============================================================
+\section{相关工作}
+\label{sec:related}
+% ============================================================
+
+本节压缩自开题调研，按四条技术脉络梳理（覆盖 $\geq$5 篇代表性工作），并在表~\ref{tab:positioning} 总结 VisualFix 的定位。
+
+\subsection{视觉驱动的 UI 代码生成与优化}
+
+Design2Code~\cite{si2024design2code} 建立真实网页 UI 还原基准；UI2CODEN~\cite{ui2coden2025} 将任务拓展为迭代式 UI-to-Code；ReLook~\cite{relook2025}、VinciCoder~\cite{vincicoder2025} 将「渲染$\to$视觉反馈」引入训练。它们面向\textbf{全局生成/优化}，不回答「已有缺陷代码中哪一行、哪个属性错了」。
+
+\subsection{UI 视觉缺陷自动检测}
+
+Macklon 等~\cite{macklon2025} 在 Canvas 场景用 VLM 做语义级检测；Minuku~\cite{minuku2025} 面向移动端「违反常识」的显示问题。二者验证 VLM 可发现异常，但\textbf{不输出代码级最小补丁}。
+
+\subsection{多模态程序修复与跨模态对齐}
+
+GALA~\cite{liu2026gala} 用 UI 图与代码图结构对齐，在 SWE-bench Multimodal 上表现突出，是 VisualFix 最接近的对标；但其粒度在文件/函数级。AI Scientist-v2~\cite{aiscientistv2} 揭示\textbf{开环视觉反馈}易漏检，启发我们在方案 B 中保留推理时闭环验证。
+
+\subsection{GUI 视觉定位（使能技术）}
+
+SeeClick~\cite{cheng2024seeclick} 与 R-VLM~\cite{park2025rvlm} 证明 VLM 可在截图上 grounding。VisualFix 方案 B 的分层定位受 R-VLM「zoom-in」启发，但 zoom 目标由 \textbf{DOM 树层级}决定，而非模型自选裁剪框。
+
+\subsection{差异化定位}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{VisualFix 与相关方法对比（摘自开题并随期末更新）}
+    \label{tab:positioning}
+    \small
+    \begin{tabular}{@{}lcccc@{}}
+        \toprule
+        方法类别 & 视觉理解 & 定位粒度 & 最小化修复 & 推理时闭环 \\
+        \midrule
+        像素级回归测试 & $\times$ & 像素区域 & $\times$ & $\times$ \\
+        端到端 UI 生成 & $\checkmark$ & 全局重写 & $\times$ & 部分 \\
+        纯视觉检测 & $\checkmark$ & 仅检测 & $\times$ & $\times$ \\
+        多模态 APR (GALA) & $\checkmark$ & 文件/函数 & 部分 & $\times$ \\
+        \textbf{VisualFix（目标）} & $\checkmark$ & \textbf{CSS 属性} & $\checkmark$ & $\checkmark$ \\
+        \textbf{VisualFix 方案 A（已实现）} & \textbf{弱}$^\dagger$ & 行级（模型猜） & 意图 & $\times$ \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.3em}
+    {\footnotesize $^\dagger$ 见第~\ref{sec:exp} 节视觉消融。}
+\end{table}
+
+% ============================================================
+\section{数据集构建}
+\label{sec:dataset}
+% ============================================================
+
+VisualFix 的全部训练/评测用数据采集、缺陷注入、处理与 Playwright 渲染，均导出为 Parquet（含 \texttt{dataset-b2/b3}、方案 A 训练集及 L2 评测集 \texttt{dataset-a\_test} 等，见下文各节）。核心经验：\textbf{数据源、结构化 GT 与任务拆分比单纯扩规模更重要}。
+
+\subsection{三代方案与淘汰原因}
+
+\textbf{1 代（WebSight + 正则注入）}：以合成 Tailwind 页为来源，正则替换 \texttt{<style>} 注入缺陷。页面结构扁平、注入参数保守时视觉变化微弱，且 schema 无 selector/property GT，\textbf{无法训练 Stage 2/3}，故淘汰。
+
+\textbf{2 代（WebCode2M + 双页渲染）}：切换真实 HTML，采用极端注入参数与 SSIM 过滤，产出 \texttt{html\_fine/html\_bug} 双图对。但注入不记录元数据，Stage 2/3 只能靠 \texttt{css\_diff} 反推，多变更样本丢弃率高；中文类型标签与推理契约不一致，故淘汰。
+
+\textbf{2.5 代（行级修复）}：用 \texttt{difflib} 提取变更行号，训练模型从全页图猜 \texttt{line\_fix}。实验表明 strict$\approx 0$：全页视觉负担过重、生成空间过大，故淘汰。
+
+\textbf{3 代（任务拆分）}：将数据构造拆为 \textbf{B2 层级定位}与 \textbf{B3 属性修复}两条独立管线，schema 与 \texttt{yx} 推理 XML 契约一一对应。
+
+\subsection{dataset-b2：层级定位}
+
+输入 \texttt{dataset-ori}，经 \texttt{css\_diff} 得 \texttt{target-selector}（仅保留单变更行），沿 DOM 路径在 bug 页面上生成带颜色 outline 的层样本；含约 17.5\% 负样本（\texttt{drill=abort}）。主要字段：\texttt{image-refer}、\texttt{image-outline}、\texttt{colour-map}、\texttt{gt-xml}（\texttt{target-colour} + \texttt{drill}）。由 5.5 万 ori 扩至约 \textbf{10 万}层样本；多进程 Playwright worker 直写 Parquet。
+
+\subsection{dataset-b3：属性修复}
+
+从 WebCode2M 子集重新出发，用 \textbf{tinycss2} 做单属性精确注入，记录 \texttt{InjectionRecord}；采用 \textbf{CSSOM mutation} 单页渲染（避免双 \texttt{goto} 坐标漂移），DPR 固定为 1，按元素 union bbox 裁剪双图。GT 为 \texttt{property/old\_value/new\_value} XML；12 格（4 缺陷类型 $\times$ 3 子策略）均衡器控制分布。该设计与 B3 \texttt{vision\_only} + \texttt{constrain\_property} 生产配置对齐。
+
+\subsection{方案 A 训练集与 L2 评测集}
+
+除 \texttt{dataset-b2/b3} 外，还包括：\textbf{（1）}方案 A 端到端微调所用约 4 万训练 / 1 万验证 Parquet（双图 + \texttt{html\_bug} + 行级 gold）；\textbf{（2）}L2 系统评测集 \texttt{dataset-a\_test}（200 条分层抽样 case 及对应渲染产物）。模型训练与 L2 批评估在 \texttt{yzy/yx} 侧消费上述 Parquet，数据注入与离线渲染不在训练代码路径中完成。
+
+\subsection{与训练/评测 split 的关系}
+
+L1 训练/验证使用 B2/B3 validation Parquet；L2 使用 \texttt{dataset-a\_test}（见上节）。各 split 在数据构建阶段划定，以避免训练泄漏。
+
+\subsection{数据资产总览}
+
+表~\ref{tab:dataset_inventory} 汇总本项目构建的主要数据集（缺陷注入、处理与 Playwright 渲染均由张博然完成）。规模为数据构建阶段的统计口径。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{VisualFix 数据资产总览}
+    \label{tab:dataset_inventory}
+    \small
+    \begin{tabular}{@{}llrp{4.2cm}@{}}
+        \toprule
+        数据集 & 主要用途 & 规模（约） & 关键字段 / 说明 \\
+        \midrule
+        \texttt{dataset-ori} & B2 上游 & 5.5 万页 & 单 selector 变更 ori HTML \\
+        \texttt{dataset-b2} & 模块 2 训练 & 训 12.5 万 / 验 2.5 万 / 测 1.25 万 & \texttt{colour-map} + \texttt{gt-xml} \\
+        \texttt{dataset-b3} & 模块 3 训练 & 训 9.9 万 / 验 2.8 万 / 测 1.4 万 & \texttt{property/old/new} XML \\
+        方案 A Parquet & 端到端训练 & 训 4 万 / 验 1 万 & 双图 + \texttt{html\_bug} + 行级 gold \\
+        \texttt{dataset-a\_test} & L2 系统评测 & 200 case & 四类缺陷分层随机；600+ L2 runs \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ============================================================
+\section{任务定义与总体方案}
+\label{sec:method}
+% ============================================================
+
+\subsection{任务定义}
+
+对每个样本，给定：
+
+\begin{itemize}
+    \item $I_{\mathrm{bug}}$：错误页面渲染截图；
+    \item $I_{\mathrm{fine}}$：参考（正确）页面渲染截图；
+    \item $C_{\mathrm{bug}}$：错误页面的 HTML/CSS 源码（训练与方案 A 推理中为\textbf{全量}文本）。
+\end{itemize}
+
+模型需输出修复方案 $Y$，采用固定文本格式：
+
+\begin{verbatim}
+type: <错误类型>
+<行号>|<该行应改成的内容>
+...
+\end{verbatim}
+
+错误类型 $type \in \{\text{布局错位}, \text{样式异常}, \text{尺寸失调}, \text{层叠错误}\}$。
+评测时解析 $Y$，并与标注 $Y^\ast$ 比较。
+
+\subsection{评测指标}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{VisualFix 主要评测指标}
+    \label{tab:metrics}
+    \begin{tabular}{llp{6.5cm}}
+        \toprule
+        指标 & 符号 & 说明 \\
+        \midrule
+        验证交叉熵 & eval\_loss & 在验证子集（500 条）上的 NLL；\textbf{方案 A 早期曾用于选模}，方案 B 仅作训练监控 \\
+        严格准确率 & strict\_acc & type、行号列表、各行 line\_fix 全部一致的比例；\textbf{方案 A/B 主选模指标} \\
+        分解指标 & type / line\_num / line\_fix & 单项命中率 \\
+        解析成功率 & parse\_rate & 输出能否被解析为结构化方案 \\
+        视觉消融一致性 & same\_parsed & 固定 HTML、替换无关图后输出是否与「正确图」一致 \\
+        \midrule
+        \multicolumn{3}{l}{\textit{方案 B 模块 2（分层定位 XML）补充指标：}} \\
+        B2 strict 准确率 & eval\_b2\_strict\_acc & \texttt{target-colour} 与 \texttt{drill} 均正确（可选含 \texttt{defect-type}） \\
+        B2 分解指标 & colour / drill / type & 各 XML 字段单独命中率 \\
+        B2 解析率 & eval\_b2\_parse\_rate & localization XML 可解析比例 \\
+        \midrule
+        \multicolumn{3}{l}{\textit{方案 B 模块 3（最小化修复 XML）补充指标：}} \\
+        B3 strict 准确率 & eval\_b3\_strict\_acc & \texttt{property}、\texttt{old\_value}、\texttt{new\_value} 均正确 \\
+        B3 分解指标 & property / old / new & 各 XML 字段单独命中率 \\
+        B3 解析率 & eval\_b3\_parse\_rate & repair XML 可解析比例 \\
+        \midrule
+        \multicolumn{3}{l}{\textit{系统级（L2，Playwright 全链路）：}} \\
+        Fix Rate@$K$ & FR@$K$ & $K$ 轮内至少一次验证通过的 case 比例；主 headline 指标 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{生成式 strict 评测与分项指标：为何放弃 eval\_loss 选模}
+\label{sec:strict_eval_design}
+
+方案 A 的 Plan B 基线曾以 \textbf{eval\_loss 最低 @step 200} 部署 slot\_1，但后续加权实验与视觉消融表明：\textbf{CE 下降不等于「修对了」}。因此我们为三类任务统一引入一套与业务目标对齐的评测体系（实现见 \texttt{line\_fix\_metrics.py}、\texttt{b2\_localization\_eval\_callback.py}、\texttt{b3\_repair\_eval\_callback.py}；设计讨论见 \texttt{LOSS\_AND\_METRICS\_DISCUSSION.md}）。
+
+\paragraph{核心原则：训练 loss 与选模 metric 解耦。}
+\begin{itemize}
+    \item \textbf{训练 loss}（token 级 CE / 加权 CE）必须可微，驱动梯度；
+    \item \textbf{验证 metric}（strict + 分项）在 eval 时走\textbf{真实自回归生成}，不要求可微，直接对应「部署后用户看到的结果」。
+\end{itemize}
+
+\paragraph{双轨 eval，各取所长。}
+每次 periodic eval 同时记录两条曲线，但\textbf{用途不同}：
+\begin{enumerate}
+    \item \textbf{eval\_loss}：在固定 500 条子集上做 teacher-forcing NLL，\textbf{便宜、平滑}，用于观察是否数值发散、是否严重过拟合 CE；\textbf{不}再作为 B2/B3 的 \texttt{metric\_for\_best\_model}。
+    \item \textbf{eval\_*\_strict\_acc}：在独立 200 条子集上 \texttt{model.generate()}，解析后与金标逐字段比对；\textbf{贵但可信}，用于早停、Top-K checkpoint 与生产部署。
+\end{enumerate}
+
+\paragraph{strict + 分项：既严又可诊断。}
+\textbf{strict} 采用整句 0/1（任一字段错则全错），与开题「最小补丁须完全正确」一致；同时记录\textbf{分项准确率}，避免「其实 colour 全对、只差 drill」却显示 0\% 的信息损失，并直接指向改数据/改 prompt 的方向。表~\ref{tab:decomposed_examples} 给出本项目的典型用法。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{分项指标如何驱动迭代（实证案例）}
+    \label{tab:decomposed_examples}
+    \small
+    \begin{tabular}{@{}lp{3.2cm}p{4.2cm}p{4.8cm}@{}}
+        \toprule
+        任务 & strict 现象 & 分项线索 & 据此决策 \\
+        \midrule
+        方案 A & 恒 0\% & parse$\approx$1，type$\approx$10\% & 非格式问题；转视觉消融 + 方案 B \\
+        B2 三字段 & 25\% & colour/drill$\approx$55\%，type$\approx$28\% & 去掉 defect-type 字段 \\
+        B2 no\_type & 45\%@1500 & colour 58\%，drill 61\% & 瓶颈在 drill/多色，非解析 \\
+        B3-v0@700 & 8\% & property 89\%，new 9\% & \textbf{CE 仍降但生成已崩}；停训 @300 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{选模、早停与 Top-K。}
+各 run 的 \texttt{config.json} 统一设 \texttt{metric\_for\_best\_model} 为对应 strict（\texttt{eval\_strict\_acc} / \texttt{eval\_b2\_strict\_acc} / \texttt{eval\_b3\_strict\_acc}），\texttt{greater\_is\_better=true}。Trainer 据此维护 \texttt{checkpoint-eval-top1/2}；\texttt{eval\_loss} 仍写入 W\&B 供对照。该设计直接避免了 B3「继续训到 800 step 时 CE 尚可、strict 已从 46.5\% 跌至 8\%」的\textbf{误选模}——若仍看 eval\_loss，几乎必然选到崩溃后的 checkpoint。
+
+图~\ref{fig:ce_strict_curves} 从 \texttt{train.log} 复现\textbf{双轨曲线}：左轴为 teacher-forcing 的 \texttt{eval\_loss}，右轴为生成式 strict 及分项（\%）。可见 CE 与 strict \textbf{可长期背离}——尤以 B3 为甚：\texttt{property} 在 step 700 仍约 89\%，但 \texttt{new\_value} 与 strict 已崩溃；B2 则表现为 strict 中后期震荡、峰值出现在 step 1500 而非训练末期。
+
+\begin{figure}[!htbp]
+    \centering
+    \begin{minipage}{0.92\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{curve_b3_ce_vs_strict.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(a)} B3-v0：step 300 后 strict 与 \texttt{new\_value} 骤降，\texttt{property} 仍高位}
+        \label{fig:curve_b3_ce_strict}
+    \end{minipage}
+    \par\vspace{0.4em}
+    \begin{minipage}{0.92\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{curve_b2_ce_vs_strict.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(b)} B2 \texttt{no\_type}：strict 非单调，全局最优 @step 1500（45\%）}
+        \label{fig:curve_b2_ce_strict}
+    \end{minipage}
+    \caption{CE（teacher-forcing）与生成式 strict/分项曲线对照（由 \texttt{build\_ce\_strict\_curve\_figures.py} 从训练日志绘制）。}
+    \label{fig:ce_strict_curves}
+\end{figure}
+
+\paragraph{与方案 A 的教训衔接。}
+方案 A 的教训是：\textbf{只看 CE 会在 step 200 过早定格}，且无法发现 strict=0 与视觉未用；方案 B 的 strict 曲线则暴露出 B2 的\textbf{非单调}（须在 1500 而非 500 停）与 B3 的\textbf{单峰过拟合}（必须在 300 停）。这正是我们将 strict 及分项值置于决策中心的动机。
+
+\subsection{系统架构}
+
+两套方案共享 Playwright 渲染与视觉验证闭环。\textbf{训练/评测数据}中的截图在数据集构建阶段离线渲染（第~\ref{sec:dataset} 节）；\textbf{推理与 L2 批评估}时的在线渲染与闭环在 \texttt{yx} 实现（第~\ref{sec:system_impl} 节）。中间推理环节差异便于 RQ2 对比。
+
+\paragraph{共享模块 1：渲染引擎（\texttt{render\_engine.py}）。}
+基于 Playwright 在 $1280\times 720$ viewport 渲染页面，提取 DOM bounding box 建立元素--像素映射；截图前冻结 \texttt{animation}/\texttt{transition} 以保证确定性。
+
+\paragraph{视觉验证（\texttt{pipeline.py} 末端）。}
+应用补丁后重新渲染，由 VLM 对比修复前后图与参考图；未通过则\textbf{代码回滚}并进入下一轮，最多 $K$ 轮（批评估取 $K{=}1,5,10$）。
+
+\paragraph{方案 A。}
+渲染 $\to$ 端到端修复（VLM，\texttt{slot\_1}）$\to$ 视觉验证。
+
+\paragraph{方案 B（已实现）。}
+渲染 $\to$ 分层定位（\texttt{tracer.py} 颜色编码 + \texttt{slot\_2}）$\to$ 最小化修复（\texttt{slot\_3}）$\to$ 视觉验证。推理经 \texttt{vlm\_model\_pool.py} 调度三槽位权重；FastAPI 以 NDJSON 流式推送各阶段状态，React 前端提供调试界面（详见第~\ref{sec:system_impl} 节）。
+
+\textbf{架构图}见开题 \texttt{architecture\_a.pdf} / \texttt{architecture\_b.pdf}，终稿插入 \texttt{figures/} 后即可引用。
+
+\subsection{数据构造（概要）}
+
+开题思路为程序化注入四类 CSS 缺陷并自动生成 gold 标注。数据构造、处理与 Playwright 渲染详见第~\ref{sec:dataset} 节（含 \texttt{dataset-b2/b3}、方案 A 约 4 万训练 / 1 万验证 Parquet、L2 评测集 \texttt{dataset-a\_test}）。
+
+\subsection{关键设计决策（摘自开题）}
+
+\begin{itemize}
+    \item \textbf{单模型多角色}：方案 B 计划用同一 Qwen2.5-VL-7B，以 \texttt{[DIAGNOSE]/[REPAIR]/[VERIFY]} 等 prompt 前缀切换任务，适配 24GB 单卡。
+    \item \textbf{确定性溯源}：模块 2 用颜色--元素查表，避免 VLM 从全页 HTML「猜」行号（与方案 A 失败模式直接相关）。
+    \item \textbf{修复范围}：仅修改 CSS 属性值，不改 DOM 结构，保证颜色编码可标记目标元素。
+    \item \textbf{微调任务拆分}：开题规划三类数据——分层定位、CSS 片段修复、端到端修复；当前\textbf{端到端}（方案 A）、\textbf{分层定位}（模块 2）与\textbf{最小化修复}（模块 3，经 v0$\to$v4 迭代）均已训练并完成 slot 部署（模块 3 最优 \textbf{v3@200，57.0\%}）。
+\end{itemize}
+
+% ============================================================
+\section{方案 A：端到端实现}
+% ============================================================
+
+\subsection{模型与训练配置}
+
+\begin{itemize}
+    \item \textbf{基座}：Qwen2.5-VL-7B-Instruct（本地路径 \texttt{ori\_model}）；
+    \item \textbf{微调}：QLoRA 4bit（NF4 + double quant），LoRA $r{=}8$，$\alpha{=}16$，dropout $0.15$；
+    \item \textbf{注入层}：仅 \texttt{q/k/v/o\_proj}（attention 四模块，称训练代号「Plan B」配置）；
+    \item \textbf{优化}：学习率 $5\times10^{-5}$，\texttt{max\_seq\_length=16384}，损失为分块 NLL（\texttt{chunked\_nll}），仅在 assistant 段计算；
+    \item \textbf{数据}：训练约 4 万条、验证 1 万条 Parquet（第~\ref{sec:dataset} 节）；四类错误类型各 25\% 均衡。
+\end{itemize}
+
+另进行一轮\textbf{加权 loss + strict 早停}实验（type/line\_num/line\_fix 权重 1.25/2.5/1.0），用于验证更严监督是否改善 strict；结果见第~\ref{sec:exp} 节。
+
+\subsection{数据格式与提示词}
+
+每条样本包含双图字节流与 \texttt{html\_bug} 文本。用户提示词要求模型根据截图与代码输出上述格式的修复方案；训练标签为 gold $Y^\ast$。
+
+\subsection{推理与评测工具}
+
+代码仓库 \texttt{/root/yzy} 提供：
+
+\begin{itemize}
+    \item \texttt{scripts/infer\_lora\_vl.py}：双图 + HTML 推理；
+    \item \texttt{scripts/sample\_strict\_debug.py}：批量 strict 抽检；
+    \item \texttt{scripts/vision\_ablation.py}：固定 HTML、替换无关图的视觉消融。
+\end{itemize}
+
+生产权重按任务分槽部署：\texttt{slot\_1}（方案 A）、\texttt{slot\_2}（模块 2 @1500）、\texttt{slot\_3}（模块 3 @300），详见 \texttt{FINETUNED\_MODEL\_INFERENCE.md}。
+
+% ============================================================
+\section{实验设计与结果分析}
+\label{sec:exp}
+% ============================================================
+
+\subsection{实验环境}
+
+\paragraph{算力来源（说明）。}
+课程允许使用云平台等第三方算力；\textbf{本小组未使用课程或校方统一提供的算力配额}，而是在 \textbf{AutoDL} 按量\textbf{自行租赁} GPU 完成实验。这与开题中「自行申请算力」的表述一致，但具体供应商为 AutoDL 而非校方超算。
+
+\begin{itemize}
+    \item \textbf{微调与训练}：AutoDL \textbf{RTX 5090}（32GB）实例（华北 B1 区，\texttt{connect.bjb1.seetacloud.com}），用于 QLoRA 全量训练、strict eval 与加权实验；
+    \item \textbf{推理与开发（规划/进行中）}：AutoDL \textbf{RTX 4090D}（24GB）实例（华北 B2 区，\texttt{connect.bjb2.seetacloud.com}），用于权重部署、批量推理、视觉消融与报告联调；与训练机\textbf{数据盘分离}，权重经 \texttt{autodl-tmp} 同步或 \texttt{scp} 拷贝；
+    \item \textbf{软件}：Python 3.x，Conda 环境 \texttt{yzy\_lora}，Transformers 5.8.0，PEFT，bitsandbytes；
+    \item \textbf{日志}：Weights \& Biases 项目 \texttt{yzy-lora-a}（方案 A）、\texttt{yzy-lora-b2}（模块 2）、\texttt{yzy-lora-b3}（模块 3）。
+\end{itemize}
+
+开题曾估算约 140 GPU 小时、预算约 210 元量级；实际训练（含重开 run、strict 评测）在 5090 上累计约十余小时/次实验量级，费用由小组自筹。
+
+\subsection{统一实验协议}
+\label{sec:protocol}
+
+除特别说明外，各轮实验遵循同一套\textbf{训练—评测—选模—分析}闭环，便于横向对比与迭代决策。\textbf{评测哲学}（放弃 eval\_loss 选模、改用 strict 及分项指标）见第~\ref{sec:strict_eval_design} 节。
+
+\paragraph{训练启动。}
+在 AutoDL 5090（bjb1）上通过 \texttt{tmux} 会话启动：\texttt{cd /root/yzy/<实验目录> \&\& bash run.sh}。配置写入各目录 \texttt{config.json}；日志同步至 W\&B 项目 \texttt{yzy-lora-a/b2/b3} 与本地 \texttt{outputs/<run>/train.log}。
+
+\paragraph{生成式评测（strict）。}
+每隔 \texttt{eval\_steps}（多为 100）在验证集上\textbf{真实自回归生成}（非 teacher-forcing），解析 XML/文本后与金标逐字段比对。\textbf{strict}：全部字段完全一致方计 1，否则 0。方案 A 评 \texttt{type + line\_num + line\_fix}；模块 2 评 \texttt{target-colour + drill}（可选 \texttt{defect-type}）；模块 3 评 \texttt{property + old\_value + new\_value}。每次默认抽 \textbf{200 条}（与训练 CE 子集 500 条分离）。
+
+\paragraph{约束解码。}
+模块 2 在生成 \texttt{target-colour} 时可将输出限制在当前层 \texttt{colour-map} 键名与 \texttt{none}；模块 3 将 \texttt{property} 限制在样本 \texttt{candidates} 列表。约束降低「幻觉颜色/属性名」，\textbf{不}解决数值与 drill 策略错误。
+
+\paragraph{选模与部署。}
+维护 \texttt{checkpoint-eval-top1/2}：按 \texttt{eval\_*\_strict\_acc} 保留最优两步。生产权重拷贝至 \texttt{finetuned\_models/slot\_\{1,2,3\}/lora\_adapter/}，并在 4090D（bjb2）同步推理。若 top 目录被轮换删除，使用 \texttt{\_eval\_staging\_step<N>} 备份。
+
+\paragraph{错例分析。}
+在选定 checkpoint 上对固定验证子集（常取前 100/200 条）运行 \texttt{analyze\_*\_errors.py}，导出 \texttt{summary.json}、逐样本 \texttt{records.jsonl} 与可视化图，按 \texttt{n\_colours}、\texttt{depth}、\texttt{propagation} 等工程字段分层统计。
+
+\paragraph{阴性实验判定。}
+若新策略（加权 loss、过采样、\texttt{full} prompt 等）在\textbf{同一固定子集}上与基线逐样本预测\textbf{零翻转}，或 strict 显著低于基线，则记为\textbf{阴性}，不更新部署槽位。
+
+\subsection{主实验：端到端 QLoRA}
+
+\paragraph{基线 run（Plan B 配置）。}
+在验证集 500 条上，step 200 取得最低 \textbf{eval\_loss $\approx$ 1.503}，故选为 slot\_1 部署权重。token 准确率随 step 缓慢上升至约 0.79，但\textbf{未}进行大规模 strict 评测。
+
+\paragraph{加权 + strict 早停 run（W\&B \texttt{572ubnzn}）。}
+训练至 step 1050 因 \texttt{eval\_strict\_acc} 连续 20 次 eval 无提升而早停。关键现象：
+
+\begin{enumerate}
+    \item \textbf{strict\_acc 从 step 50 至 1050 恒为 0}（每次 strict eval 200 条）；
+    \item eval\_loss 最低约 \textbf{1.527@50}，差于基线 1.503@200；
+    \item \textbf{type\_acc} 约 10\%--12\%，且预测类别高度集中于「布局错位」；
+    \item parse\_rate 多数为 1.0，说明\textbf{格式学会}但\textbf{语义未对齐}。
+\end{enumerate}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{加权+strict run 与基线对比（摘要）}
+    \label{tab:compare}
+    \begin{tabular}{lccc}
+        \toprule
+        维度 & 基线 @200 & 加权+strict @200 & 加权+strict 末段 \\
+        \midrule
+        eval\_loss & $\approx$1.503 & $\approx$1.543 & $\approx$1.65 \\
+        strict\_acc & 未系统评 & 0 & 0 \\
+        生产部署 & 是 & 否 & 否 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{人工抽检与错误分析}
+
+在 checkpoint-200/1000 上各抽检 8--20 条：\textbf{解析成功率 95\%--100\%}，但 \textbf{strict 为 0}。典型失败模式为：无论 gold 是「样式异常」还是其他类型，模型均输出 \texttt{type: 布局错位} 与行 10 附近 \texttt{margin: auto;} 等\textbf{固定模板}，说明模型未按样本区分，而是学习了一个高频输出的局部最优。
+
+这与训练集\textbf{四类均衡}（每类 25\%）矛盾，可排除「标签分布失衡」作为主因，更支持\textbf{优化困难 + 任务过难 + 视觉未用} 的解释。
+
+\subsection{视觉消融实验}
+
+\textbf{目的}：验证模型是否真正利用截图信息。
+
+\textbf{设置}：固定验证集样本 index=0 的 $C_{\mathrm{bug}}$；\textbf{正常组}使用该样本的 $(I_{\mathrm{bug}}, I_{\mathrm{fine}})$；\textbf{乱序组}将 bug/fine 图替换为 index 500 与 1500 的无关截图。
+
+\textbf{结果}（slot\_1 @ step 200）：两组输出\textbf{原文完全相同}，解析后 JSON 亦完全相同；均预测「布局错位」而非 gold「样式异常」。如表~\ref{tab:ablation}。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{视觉消融结果（单样本，可复现）}
+    \label{tab:ablation}
+    \begin{tabular}{lcc}
+        \toprule
+        条件 & 与正常组输出一致 & 与 gold 一致 \\
+        \midrule
+        正常双图 & -- & 否 \\
+        无关双图 & \textbf{是} & 否 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{结论}：在当前端到端微调下，VLM \textbf{几乎未依赖视觉}，主要根据 HTML 做模式匹配。这是\textbf{结构性瓶颈}，难以仅靠调学习率或 loss 权重解决。
+
+\subsection{与开题评测指标的关系}
+
+开题规划端到端 Fix Rate（SSIM+CLIP 阈值）、模块 Hit Rate 等。当前阶段以训练可用的 \textbf{strict}（与 gold 完全一致）及 \textbf{eval\_loss} 为主——strict 更严，均为 0 说明尚未达到开题「修复成功」标准；CE 下降仅反映 token 级拟合，与开题强调的「视觉一致」仍有差距。后续将按开题校准 $\tau_s,\tau_c$ 并报告 Fix Rate。
+
+\subsection{实验小结}
+
+方案 A 作为开题\textbf{对照基线}的价值已体现：（1）CE 可降至约 1.5 但 strict 仍为 0；（2）视觉消融证明「看图」未被学会，对应 RQ5；（3）为方案 B 的「VLM 只做视觉比对 + 工程做 DOM 映射」提供实证动机，支撑 RQ2。
+
+% ============================================================
+\section{实验全流程与迭代记录}
+\label{sec:full_log}
+% ============================================================
+
+本节按\textbf{时间顺序}记录各轮实验：\textbf{假设/动机} $\to$ \textbf{具体设置} $\to$ \textbf{曲线与数字} $\to$ \textbf{说明了什么} $\to$ \textbf{下一步应对}。细节日志见 \texttt{docs/LORA\_A\_RUN\_REPORT\_20260603.md}、\texttt{CHANGELOG\_LORA\_B2/B3.md}。
+
+\subsection{方案 A：三轮实验}
+
+\subsubsection{实验 A-0：Plan B 基线（slot\_1）}
+
+\textbf{怎么试的：}在约 4 万条 \texttt{parquet\_line\_fix} 上 QLoRA 微调（$r{=}8$，lr $5{\times}10^{-5}$），\texttt{eval\_steps=100}，仅用验证集 500 条的 \textbf{eval\_loss（CE）}选模，\textbf{未}接入 strict 生成评测。
+
+\textbf{结果：}step \textbf{200} 取得最低 \textbf{eval\_loss $\approx$ 1.503}，token 准确率约 0.79；该权重部署为 \texttt{slot\_1}。
+
+\textbf{曲线形态：}CE 自 step 100 起缓慢下降后在 150--250 区间触底，后期在 1.5--1.65 间震荡，\textbf{无}与 step 200 明显更优的后期点。
+
+\textbf{说明什么：}交叉熵下降\textbf{不能}代表端到端修复成功；当时缺少生成式 strict，可能过早以 CE 选模。
+
+\textbf{应对：}在 A-1 中接入 weighted loss + strict eval + 更密 eval（50 step）与早停，检验能否打破 strict=0。
+
+\subsubsection{实验 A-1：加权 loss + strict 早停（W\&B \texttt{572ubnzn}）}
+
+\textbf{怎么试的：}在 A-0 同档 LoRA 上新增：\texttt{enable\_line\_fix\_weighted\_loss}（type=1.25, line\_num=2.5）、\texttt{enable\_line\_fix\_strict\_eval}（200 条/次）、\texttt{metric\_for\_best\_model=eval\_strict\_acc}、\texttt{patience=20}、\texttt{eval\_steps=50}。此前两次 run 因 strict generate 与 chunked forward 不兼容导致 step 100 崩溃或 strict 恒 0；本轮修复 \texttt{hf\_forward\_for\_generation} 后\textbf{从 step 0 重训}。
+
+\textbf{CE 曲线（验证 500 条）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{方案 A 加权 run 的 eval\_loss 轨迹（摘要）}
+    \label{tab:a_ce_curve}
+    \small
+    \begin{tabular}{ccccccc}
+        \toprule
+        step & 50 & 100 & 200 & 500 & 750 & 1050 \\
+        \midrule
+        eval\_loss & \textbf{1.527} & 1.611 & 1.543 & 1.605 & 1.592 & 1.651 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{strict 曲线：}step 50 至 1050 \textbf{每次 eval 均为 0}；\texttt{parse\_rate} 多数 1.0，\texttt{type\_acc} 仅 10\%--12\% 且预测高度集中于「布局错位」。
+
+\textbf{说明什么：}（1）加权 CE \textbf{未}带来 CE 或 strict 收益，最低 CE 仍差于 A-0@200；（2）模型学会\textbf{输出格式}但未学会\textbf{按样本区分语义}；（3）以 strict 为早停指标时，约 1050 step（0.21 epoch）即停，数据未充分遍历。
+
+\textbf{应对：}（1）\textbf{停止}该 run，保留 A-0 为 slot\_1；（2）启动\textbf{视觉消融}验证是否利用截图；（3）将主线转向方案 B，避免端到端多字段联合解码。
+
+\subsubsection{实验 A-2：视觉消融}
+
+\textbf{怎么试的：}固定验证样本 index=0 的 HTML；\textbf{正常组}用其 $(I_{\mathrm{bug}}, I_{\mathrm{fine}})$；\textbf{乱序组}将双图替换为 index 500/1500 的无关页截图。对比 slot\_1@200 的完整生成文本。
+
+\textbf{结果：}两组输出\textbf{字节级完全相同}，均预测「布局错位」而非金标「样式异常」。
+
+\textbf{说明什么：}当前端到端微调下 VLM \textbf{几乎不读图}，主要对 HTML 做模板匹配——这是\textbf{结构性瓶颈}，难以仅靠调 lr 或 loss 权重解决。
+
+\textbf{应对：}方案 B 模块 2 默认\textbf{不向模型提供全量 HTML}，强制视觉比对；模块 3 同样采用 \texttt{vision\_only} prompt。
+
+\subsection{方案 B 模块 2：六轮实验}
+
+\subsubsection{实验 B2-1：三字段 \texttt{lora\_b2}（含 defect-type）}
+
+\textbf{怎么试的：}在 \texttt{dataset-b2/} 上训练，输出 \texttt{target-colour + drill + defect-type}，\texttt{b2\_prompt\_mode=vision\_only}（双图 + 视觉指令），\texttt{eval\_b2\_strict\_acc} 选模。
+
+\textbf{结果：}训练至 step 1500 附近 strict 约 \textbf{25.5\%}；分解可见 \texttt{colour/drill} 各约 55\%--60\%，但 \texttt{type} 仅约 25\%--32\%，\textbf{拖累}整体 strict。
+
+\textbf{曲线形态：}step 100--1500 自约 10\% 缓慢爬升至 25\%  plateau，\textbf{无}中后期突跳。
+
+\textbf{说明什么：}在自回归 XML 中同时解码 type 与定位字段，type 错误即 strict 全灭。
+
+\textbf{应对：}启动 B2-2，\textbf{训练标签与 prompt 均去掉 defect-type}，仅保留 colour + drill。
+
+\subsubsection{实验 B2-2：\texttt{lora\_b2\_no\_type}（主力 run）}
+
+\textbf{怎么试的：}\texttt{vision\_only\_no\_type}；评测开启 colour-map \textbf{词表约束解码}；\texttt{eval\_steps=100}，维护 eval-top1/2。
+
+\textbf{完整 strict 曲线（验证 200 条，每 100 step 一点）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{\texttt{lora\_b2\_no\_type} 训练期 strict 曲线（colour 约束）}
+    \label{tab:b2_curve_full}
+    \footnotesize
+    \begin{tabular}{@{}rrrrrrrrrr@{}}
+        \toprule
+        step & 100 & 200 & 300 & 400 & 500 & 600 & 700 & 800 & 900 \\
+        strict & 35.0 & 34.0 & 34.5 & 37.5 & 40.5 & 38.0 & 40.0 & 38.5 & 40.0 \\
+        \midrule
+        step & 1000 & 1100 & 1200 & 1300 & 1400 & \textbf{1500} & 1600 & 1700 & 1800 \\
+        strict & 36.0 & 41.0 & 38.0 & 39.0 & 41.5 & \textbf{45.0} & 41.5 & 40.0 & 42.0 \\
+        \midrule
+        step & 1900 & 2000 & 2100 & 2200 & 2300 & 2400 & 2500 & 2600 & 2700 \\
+        strict & 40.0 & 40.0 & 43.0 & 40.5 & 41.5 & 40.0 & 40.0 & 40.5 & 43.5 \\
+        \midrule
+        step & 2800 & 2900 & 3000 & 3100 & & & & & \\
+        strict & 43.5 & 39.5 & 43.5 & 42.0 & & & & & \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+同期分解 @1500：\texttt{colour$\approx$58.5\%}，\texttt{drill$\approx$61.5\%}，\texttt{parse=100\%}。
+
+\textbf{曲线说明了什么：}
+\begin{enumerate}
+    \item \textbf{非单调、中后期震荡}：step 500 曾达 40.5\%，step 1000 回落至 36\%，step 1500 才达全局峰值 45\%——说明不能「训越久越好」，必须依赖生成式 eval 选模；
+    \item step 1500 之后 strict 在 39\%--43.5\% 间波动，\textbf{未超越} 45\%——继续全 epoch 训练收益有限；
+    \item 去掉 type 后 strict 自 25\% 提升至 45\%，验证「分字段、减任务」有效。
+\end{enumerate}
+
+\textbf{独立复跑（100 条，step 1500 权重）：}strict \textbf{44.0\%}，与 200 条 eval 一致，可复现。
+
+\textbf{应对：}（1）以 step 1500 部署 \texttt{slot\_2}；（2）对 100 条做错例分层分析（B2-4）；（3）试探推理期注入 colour-map（B2-5）与训练策略增强（B2-3）。
+
+\subsubsection{实验 B2-3：\texttt{lora\_b2\_no\_type\_v2}（加权 + 过采样）——阴性}
+
+\textbf{怎么试的：}从 step 1500 权重续训约 2500 step；对 \texttt{n\_colours$\geq$2} 样本提高采样权重，并对 colour/drill 字段加权 loss。
+
+\textbf{结果：}eval 最优 @step 1100 为 \textbf{45.5\%}（200 条），略高于 v1 的 45.0\%，但在\textbf{同一 100 条固定子集}上与 v1 \textbf{逐样本预测完全相同}（44 对 / 56 错，\textbf{零翻转}）。
+
+\textbf{说明什么：}eval 上的 0.5pp 提升是子集/方差噪声；策略未改变模型行为。
+
+\textbf{应对：}不替换 slot\_2；转向错例驱动的 prompt/数据策略（B2-5、B2-6）。
+
+\subsubsection{实验 B2-4：错例分析（100 条 @step 1500）}
+
+\textbf{怎么试的：}\texttt{analyze\_b2\_no\_type\_errors.py}；人工核对 \texttt{b2\_image\_stages.py} 导出图与模型输入一致。
+
+\textbf{分层结果（摘要）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{模块 2 错例分层（100 条，step 1500）}
+    \label{tab:b2_error_layers}
+    \small
+    \begin{tabular}{lcccp{4.5cm}}
+        \toprule
+        维度 & 子集 & $n$ & strict & 主要错误模式 \\
+        \midrule
+        \texttt{n\_colours} & $=1$ & 33 & 78.8\% & drill 错为主 \\
+        \texttt{n\_colours} & $\geq 2$ & 60 & $\approx$30\% & 多色消歧失败 \\
+        \texttt{propagation} & self & 59 & 37.3\% & 本层自检更难 \\
+        \texttt{propagation} & children & 14 & 57.1\% & 相对较好 \\
+        全局 & abort/none & -- & 36\% 预测 abort & 不确定则放弃 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+图~\ref{fig:b2_errors} 展示两例典型错例（由 \texttt{analyze\_b2\_no\_type\_errors.py --export-error-images} 导出双图，脚本 \texttt{build\_course\_report\_error\_figures.py} 合成标注）。
+
+\begin{figure}[!htbp]
+    \centering
+    \begin{minipage}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{b2_sample_00002.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(a)} idx=2：\texttt{n\_colours=2}，金标 blue+child，预测 none+abort}
+        \label{fig:b2_err_abort}
+    \end{minipage}
+    \hfill
+    \begin{minipage}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{b2_sample_00012.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(b)} idx=12：金标 blue+container，预测 red+child（色相混淆）}
+        \label{fig:b2_err_colour}
+    \end{minipage}
+    \caption{方案 B 模块 2 典型错例可视化（\texttt{lora\_b2\_no\_type}@step 1500）。左：多候选颜色下模型选择保守 \texttt{abort/none}；右：红蓝边框消歧失败。}
+    \label{fig:b2_errors}
+\end{figure}
+
+\textbf{说明什么：}\textbf{首要瓶颈}是候选颜色数 $\geq 2$ 时的视觉消歧，而非图像分辨率；36\% 样本预测 \texttt{drill=abort} 且常与 \texttt{target-colour=none} 共现，属\textbf{保守默认}而非色相混淆。
+
+\textbf{应对：}（1）推理期注入 colour-map 文字（B2-5）；（2）训练期 full prompt（B2-6）；（3）规划 B2-v3 从 1500 init 低 lr 短跑针对多色样本。
+
+\subsubsection{实验 B2-5：推理期 \texttt{full} prompt 消融}
+
+\textbf{怎么试的：}权重仍为 \texttt{vision\_only\_no\_type}@1500；仅在推理时将 \texttt{colour-map}、\texttt{depth} 写入 prompt。
+
+\textbf{结果（同一 100 条）：}strict \textbf{44.0\% $\to$ 43.0\%}；colour/drill 各降约 7pp；\texttt{abort} 预测由 36 增至 \textbf{60}。
+
+\textbf{说明什么：}瓶颈不在「推理时缺少颜色表文字」；额外文字反而诱发更多 abort。
+
+\textbf{应对：}放弃推理期 full prompt；转向训练期 full（B2-6）以排除「仅推理缺失」假说。
+
+\subsubsection{实验 B2-6：训练期 \texttt{lora\_b2\_no\_type\_full}——阴性}
+
+\textbf{怎么试的：}从 step 0 训练，\texttt{b2\_prompt\_mode=full}（训练与标签均含 colour-map 等工程字段）。
+
+\textbf{结果：}最优 @step 400 仅 \textbf{26.0\%} strict，远低于 B2-2 的 45\%。训练在 step 400 后已手动停止。
+
+\textbf{说明什么：}\texttt{colour-map} 文字先验\textbf{不能替代}视觉消歧，且可能引入统计捷径；与 B2-5 结论一致。
+
+\textbf{应对：}维持 \texttt{vision\_only\_no\_type} 为模块 2 主路线；后续 B2-v3 考虑数据侧重多色样本而非加长 prompt。
+
+\subsection{方案 B 模块 3：四轮实验}
+
+\subsubsection{实验 B3-0a：B3-v0 启动与 eval 故障}
+
+\textbf{怎么试的：}在 \texttt{dataset-b3/}（train 98\,840 / val 28\,240）上启动 B3-v0，\texttt{vision\_only} prompt，\texttt{property} 词表约束解码。
+
+\textbf{故障：}step 100/200 的 \texttt{b3 repair eval} 因 \texttt{b3\_repair\_eval\_callback.py} 缺少 \texttt{hf\_forward\_for\_generation}（B2 回调已有）而\textbf{报错失败}，日志写入 \texttt{eval\_b3\_strict\_acc=0} 占位，\textbf{非真实能力}。
+
+\textbf{应对：}补齐 forward 辅助函数；\textbf{废弃} step 100/200 的 eval 数字；修复后从 step 300 起信任 eval 曲线。
+
+\subsubsection{实验 B3-0b：B3-v0 主 run（修复 eval 后）}
+
+\textbf{完整 strict 曲线（验证 200 条）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{B3-v0 训练期 strict 曲线（修复 eval 后有效点）}
+    \label{tab:b3_curve_full}
+    \small
+    \begin{tabular}{ccccccc}
+        \toprule
+        step & 300 & 400 & 500 & 600 & 700 & 800 \\
+        \midrule
+        strict & \textbf{46.5} & 38.0 & 25.5 & 12.0 & 8.5 & 8.0 \\
+        property & 92.0 & 90.5 & 80.0 & 90.5 & 88.5 & 88.5 \\
+        old & 65.0 & 54.5 & 51.5 & 56.0 & 56.0 & 52.5 \\
+        new & 48.0 & 41.5 & 26.0 & 14.0 & 9.0 & 8.5 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{曲线形态：}step 300 达\textbf{单峰} 46.5\% 后\textbf{单调骤降}至约 8\%；\texttt{property} 全程维持 80\%--92\%，但 \texttt{new\_value} 从 48\% 跌至约 8\%。
+
+\textbf{说明什么：}典型\textbf{过拟合 + teacher-forcing 与自回归评测脱节}：训练 CE 仍下降时，自由生成的 \texttt{new\_value} 已崩溃；\texttt{property} 有约束解码保护故相对稳定。
+
+\textbf{独立复跑：}step 300 权重在验证前 200 条上 strict \textbf{49.0\%}，与 46.5\% 同量级，确认峰值可信。
+
+\textbf{应对：}（1）\textbf{停止} B3-v0 全 epoch 训练（已杀 tmux \texttt{b3}）；（2）以 step 300 部署 \texttt{slot\_3}；（3）错例分析定位字段瓶颈（B3-1）；（4）启动 B3-v1 短跑（B3-2）。
+
+\subsubsection{实验 B3-1：错例分析（200 条 @step 300）}
+
+\textbf{怎么试的：}\texttt{analyze\_b3\_errors.py}，输出至 \texttt{outputs/lora\_b3/error\_analysis/step300/}。
+
+\textbf{错误结构：}strict \textbf{49\%}；\texttt{property} 约 93\%；分解为 ok 49\%、\texttt{old\_and\_new} 25.5\%、\texttt{new\_only} 17\%、\texttt{property\_wrong} 7\%。
+
+\textbf{典型错例：}（1）\texttt{padding} 与 \texttt{margin}/\texttt{justify-content} 混淆；（2）数值接近但错误（\texttt{0 20px}$\to$\texttt{0 25px}）；（3）四值 CSS 简写与金标格式不一致。子集 196/200 为 layout 类型，全验证分层待补。图~\ref{fig:b3_errors} 给出两例与分项指标一致的视觉对照。
+
+\begin{figure}[!htbp]
+    \centering
+    \begin{minipage}{0.92\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{b3_sample_00004.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(a)} idx=4（\texttt{old\_and\_new}）：property=padding 正确，\texttt{0 80px$\to$0 10px} 被预测为 \texttt{0 20px 0 2px}}
+        \label{fig:b3_err_new}
+    \end{minipage}
+    \par\vspace{0.5em}
+    \begin{minipage}{0.92\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{b3_sample_00005.png}
+        \par\vspace{0.25em}
+        {\small\textbf{(b)} idx=5（\texttt{property\_wrong}）：金标 padding，预测 justify-content}
+        \label{fig:b3_err_prop}
+    \end{minipage}
+    \caption{方案 B 模块 3 典型错例可视化（B3-v0@step 300）。分项指标显示 property 仍较高，但 \texttt{new\_value} 与属性名混淆是 strict 主因。}
+    \label{fig:b3_errors}
+\end{figure}
+
+\textbf{说明什么：}\textbf{主瓶颈在 new\_value}（含 old 联合错），而非 property 名；与曲线中 new 字段暴跌一致。
+
+\textbf{应对：}启动 B3-v1 短跑；若 \texttt{new\_value} 仍瓶颈，再试字段加权 loss（B3-v2）。
+
+\subsubsection{实验 B3-2：B3-v1 短跑（已完成）}
+
+\textbf{怎么试的：}\texttt{lora\_b3\_v1/}；init=\texttt{slot\_3}@300；lr $2{\times}10^{-5}$；\texttt{max\_steps=800}；\texttt{patience=5}；W\&B \texttt{lora\_b3\_v1\_init\_step300\_lr2e5}。
+
+\textbf{完整 strict 曲线（200 条）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{B3-v1 训练期 strict 曲线}
+    \label{tab:b3_v1_curve}
+    \small
+    \begin{tabular}{ccccccc}
+        \toprule
+        step & 100 & 200 & 300 & 400 & 500 & 600 \\
+        \midrule
+        strict & 46.5 & 46.5 & 46.5 & \textbf{47.0} & 47.0 & 47.0 \\
+        new & 48.0 & 48.0 & 48.0 & \textbf{48.5} & 48.5 & 48.5 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{说明什么：}step 100--300 横盘 46.5\% 后，step 400 升至 \textbf{47.0\%}（\texttt{new} 48.5\%），500/600 确认未崩；训练在 step 600 正常结束（未跑满 800）。相对 B3-v0@300 为 \textbf{+0.5pp strict / +0.5pp new}——边际收益小，但验证了「短跑 + strict 选模」可避免 v0 式崩溃。
+
+\textbf{应对：}以 step 400 更新 \texttt{slot\_3}；启动 B3-v2 针对 \texttt{new\_value} 加权 loss。
+
+\subsubsection{实验 B3-3：B3-v2 \texttt{new\_value} 加权 loss（已完成，阴性）}
+
+\textbf{怎么试的：}\texttt{lora\_b3\_v2/}；init=v1 \texttt{checkpoint-400}；\texttt{enable\_b3\_weighted\_loss=true}，权重 \texttt{property=1.0, old\_value=1.5, new\_value=3.0}；lr $2{\times}10^{-5}$；\texttt{max\_steps=600}。实现见 \texttt{training/b3\_loss\_weights.py}。
+
+\textbf{完整 strict 曲线：}
+\begin{table}[!htbp]
+    \centering
+    \caption{B3-v2 训练期 strict 曲线（加权 loss）}
+    \label{tab:b3_v2_curve}
+    \small
+    \begin{tabular}{ccccccc}
+        \toprule
+        step & 100 & 200 & 300 & 400 & 500 & 600 \\
+        \midrule
+        strict & \textbf{47.0} & 46.5 & \textbf{47.0} & \textbf{47.0} & 46.5 & 46.5 \\
+        new & 48.5 & 48.0 & 48.5 & 48.5 & 48.0 & 48.0 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{说明什么：}step 100 即 47.0\%（继承 v1 起点），全程\textbf{未突破} 47\%；末段 500/600 回落至 46.5\%。与 B2-v2 类似，\textbf{换训练 loss 未改变生成行为的上限}。
+
+\textbf{应对：}保留 \texttt{slot\_3} 为 v1@400；启动 B3-v3 验证「容量瓶颈」假设（B3-4）。
+
+\subsubsection{实验 B3-4：B3-v3 $r{=}16$ 大 LoRA 重训（已完成，阳性）}
+
+\textbf{怎么试的：}\texttt{lora\_b3\_v3/}；\textbf{从基座全新训练}（$r{=}8$ adapter 无法扩维至 $r{=}16$）；QLoRA $r{=}16,\alpha{=}32$；\texttt{new\_value} 权重 $\times 3.5$；lr $5{\times}10^{-5}$；\texttt{max\_steps=1200}，\texttt{eval\_steps=100}，\texttt{patience=8}。
+
+\textbf{完整 strict 曲线（\texttt{eval\_topk.json}）：}
+\begin{table}[!htbp]
+    \centering
+    \caption{B3-v3 训练期 strict 曲线（$r{=}16$，验证 200 条）}
+    \label{tab:b3_v3_curve}
+    \small
+    \begin{tabular}{lcc}
+        \toprule
+        排名 & step & strict \\
+        \midrule
+        \#1 & 200 & \textbf{57.0\%} \\
+        \#2 & 300 & 49.5\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{说明什么：}相对 $r{=}8$ 档位 v1/v2 的 47\% 天花板，\textbf{增大 LoRA 容量 + 字段加权}带来 \textbf{+10pp strict}；峰值出现在 step 200，继续训练至 step 1000 未再突破（与 v0 类似的早峰后回落形态）。\textbf{部署注意}：\texttt{load\_best\_model\_at\_end} 写入输出根目录的 adapter 与 \texttt{checkpoint-200} MD5 不一致，\textbf{必须以 \texttt{checkpoint-200} 为准}。
+
+\textbf{独立复验：}部署后 \texttt{analyze\_b3\_errors.py} 在验证前 100 条上 strict \textbf{56.0\%}（property 90\%，old 68\%，new 57\%），与训练 eval 一致。
+
+\textbf{应对：}以 \texttt{checkpoint-200} 更新 \texttt{slot\_3}（5090 与 4090D 已同步）；启动 B3-v4 从 v3@200 低 lr 精修（B3-5）。
+
+\subsubsection{实验 B3-5：B3-v4 从 v3@200 精修（进行中）}
+
+\textbf{怎么试的：}\texttt{lora\_b3\_v4/}；init=\texttt{lora\_b3\_v3/checkpoint-200}；lr $2{\times}10^{-5}$；\texttt{max\_steps=400}，\texttt{eval\_steps=50}，\texttt{patience=5}；\texttt{new\_value} 权重 $\times 4.0$，\texttt{old\_value} $\times 2.0$。动机：v3 早峰在 step 200，以更密 eval + 更紧早停尝试突破 57\%。
+
+\textbf{成功线：}strict $>$ 57\%；若 step 50--150 仍 $\leq$57\% 则记阴性，保留 v3@200 生产权重。
+
+\subsection{并行与资源调度记录}
+
+\begin{itemize}
+    \item 曾并行 tmux \texttt{b2\_full}（B2-6）与 B3-v0；B2-6 在 26\%@400 判定阴性后停止；
+    \item B3-v0 过拟合确认后停 \texttt{b3}；依次完成 B3-v1（$\to$600 step）、B3-v2（600 step）；
+    \item B3-v2 阴性后启动 B3-v3（tmux \texttt{b3\_v3}，$\to$ step 1000）；\texttt{slot\_3} 已更新为 B3-v3 \texttt{checkpoint-200}（57.0\%）；B3-v4 在 tmux \texttt{b3\_v4} 进行中。
+\end{itemize}
+
+\subsection{实验决策时间线}
+\label{sec:timeline}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{关键实验决策链（摘要）}
+    \label{tab:decision_chain}
+    \footnotesize
+    \begin{tabular}{@{}p{1.8cm}p{2.8cm}p{2.2cm}p{2.2cm}p{3.8cm}@{}}
+        \toprule
+        阶段 & 观察 & 判定 & 行动 & 后续 \\
+        \midrule
+        A-1 & strict 恒 0 & 端到端失败 & 停 weighted run & 视觉消融 $\to$ 转方案 B \\
+        A-2 & 换图输出不变 & 未用视觉 & 记录 RQ5 证据 & B2 禁 HTML 捷径 \\
+        B2-1 & type$\approx$25\% & 多字段拖累 & 去 type & B2-2 strict 45\% \\
+        B2-4 & $n_c{\geq}2$ strict 30\% & 多色瓶颈 & full prompt 消融 & B2-5/6 均阴性 \\
+        B2-3 & 0 样本翻转 & v2 阴性 & 保留 slot\_2@1500 & 规划 B2-v3 \\
+        B3-0a & eval 报错 & 假 0\% & 修 callback & 信任 $\geq$300 曲线 \\
+        B3-0b & 300 峰后跌至 8\% & 过拟合 & 停训、slot\_3@300 & B3-v1 短跑 \\
+        B3-1 & new 字段主错 & 值格式难 & 字段级优化 & B3-v1/v2 \\
+        B3-2 & v1@400 47\% & 边际 +0.5pp & 更新 slot\_3 & B3-v2 加权 \\
+        B3-3 & v2 仍封顶 47\% & $r{=}8$ 容量瓶颈 & 保留 v1@400 & B3-v3 $r{=}16$ \\
+        B3-4 & v3@200 57\% & 容量假设成立 & 更新 slot\_3 & B3-v4 精修 \\
+        B3-5 & v4 进行中 & 待评 & --- & 视结果换 slot \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ============================================================
+\section{方案 B：Pipeline 设计与模块 2 实验}
+\label{sec:pipeline}
+% ============================================================
+
+本节汇报\textbf{模块 2（分层定位）}的微调实验与错例分析。训练数据 \texttt{dataset-b2} 见第~\ref{sec:dataset} 节；\texttt{yzy} 侧 Parquet 加载、QLoRA 训练、生成式 strict 评测与 L1 消融见下文。
+
+\subsection{模块 2：任务与数据}
+
+对当前 DOM 层子节点注入唯一 outline 颜色并重新渲染，将带框的 $I_{\mathrm{outline}}$ 与参考 $I_{\mathrm{refer}}$ 送入 VLM。\textbf{默认不向模型提供全量 HTML}，以规避方案 A 的文本捷径；工程侧保留 \texttt{colour-map}、\texttt{depth}、\texttt{parent-selector} 等字段供查表与实验性 \texttt{full} prompt 使用。
+
+专用数据集 \texttt{dataset-b2/}（第~\ref{sec:dataset} 节）规模约训练 12.5 万 / 验证 2.5 万 / 测试 1.25 万条（7:2:1）。模型输出为 localization XML，核心字段为：
+\begin{verbatim}
+<localization>
+  <target-colour>颜色名或 none</target-colour>
+  <drill>container | child | abort</drill>
+</localization>
+\end{verbatim}
+（三字段版本另含 \texttt{defect-type}，见下文对比。）
+
+\subsection{训练配置与评测}
+
+\begin{itemize}
+    \item \textbf{基座与 LoRA}：与方案 A 相同（Qwen2.5-VL-7B + QLoRA，$r{=}8$，仅 attention）；
+    \item \textbf{视觉分辨率}：\texttt{image\_max\_pixels=262144}（约 $2.67\times$ 方案 A），配合长宽比 padding；
+    \item \textbf{选模指标}：\texttt{eval\_b2\_strict\_acc}（字段全对）；评测时可选 \textbf{colour-map 词表约束解码}，限制 \texttt{target-colour} 仅从当前层颜色键与 \texttt{none} 中生成；
+    \item \textbf{Prompt 模式}：默认 \texttt{vision\_only\_no\_type}（纯双图 + 视觉指令，标签亦不含 \texttt{defect-type}）。
+\end{itemize}
+
+\subsection{实验变体与主结果}
+
+各轮实验的\textbf{完整训练曲线、试法与迭代应对}见第~\ref{sec:full_log} 节（表~\ref{tab:b2_curve_full}、表~\ref{tab:decision_chain}）。此处汇总最终对比：
+
+我们对比多个微调变体（均在 RTX 5090 上单卡 QLoRA 训练）：
+
+\begin{table}[!htbp]
+    \centering
+    \caption{方案 B 模块 2 微调变体对比（验证 200 条，colour 约束解码）}
+    \label{tab:b2_runs}
+    \small
+    \begin{tabular}{lcccc}
+        \toprule
+        变体 & 输出字段 & 最优 step & strict & colour / drill \\
+        \midrule
+        \texttt{lora\_b2} & 三字段（含 type） & 1500 & $\approx$25.5\% & type 拖累整体 \\
+        \texttt{lora\_b2\_no\_type} & 仅 colour + drill & 1500 & \textbf{45.0\%} & $\approx$57\% / $\approx$61\% \\
+        \texttt{lora\_b2\_no\_type\_v2} & 同上 + 加权 loss / 过采样 & 1100 & 45.5\% & 与 v1 预测\textbf{完全一致}$^\ddagger$ \\
+        \texttt{lora\_b2\_no\_type\_full} & 训练期 \texttt{full} prompt & 400 & $\approx$26.0\% & 低于 no\_type \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.3em}
+    {\footnotesize $^\ddagger$ 见第~\ref{sec:b2_error} 节 100 条逐样本对比。}
+\end{table}
+
+\textbf{要点}：（1）去掉 \texttt{defect-type} 后 strict 由约 25\% 提升至约 45\%，说明多字段联合解码仍是瓶颈；（2）训练期注入 \texttt{colour-map} 的 \texttt{full} prompt 未优于 \texttt{vision\_only\_no\_type}（26\% vs 45\%），与推理期 \texttt{full} 消融结论一致；（3）在 100 条固定验证子集上 strict 约 44\%，与 200 条 eval 一致，具有可复现性。
+
+\subsection{错例分析与分层结论}
+\label{sec:b2_error}
+
+在 \texttt{lora\_b2\_no\_type} 最优权重上，对验证集前 100 条做生成式错例分析（推理仍为 \texttt{vision\_only\_no\_type}）。人工核对导出图像（raw / padded / resized）与模型输入一致，\textbf{排除「图糊」主因}；典型样例见图~\ref{fig:b2_errors}。主要发现如下：
+
+\begin{enumerate}
+    \item \textbf{候选颜色数}：\texttt{n\_colours=1} 时 colour 准确率 100\%（约束解码下），strict 约 79\%，主要错在 \texttt{drill}；\texttt{n\_colours$\geq$2} 时 strict 骤降至约 30\%，是\textbf{首要瓶颈}。
+    \item \textbf{保守默认}：36\% 样本预测 \texttt{drill=abort}，且与 \texttt{target-colour=none} 高度共现（各 36 次），表现为「不确定则放弃」而非颜色混淆。
+    \item \textbf{颜色错误模式}：在 45 条 colour 错中，25 条为金标有颜色但预测 \texttt{none}；色相混淆（如 blue$\to$red）相对较少。
+    \item \textbf{传播方式}：\texttt{propagation=self} 的 strict（约 37\%）低于空串 / \texttt{children} 子集，说明「本层自检」场景更难。
+\end{enumerate}
+
+对 v2（加权 loss + 多色过采样、从 step 1500 续训 2500 step）的 100 条对比表明：\textbf{与 v1 逐样本预测完全相同}（44 对 / 56 错，无一条翻转），说明该轮训练策略未改变部署行为。
+
+\subsection{消融：推理期注入 colour-map}
+
+仅在\textbf{推理}时将 \texttt{colour-map}、\texttt{depth} 写入 prompt（\texttt{full} 模式），训练权重仍为 \texttt{vision\_only\_no\_type}。同一 100 条验证上：strict 由 44.0\% 降至 43.0\%，colour / drill 各降约 7 个百分点，\texttt{abort} 预测由 36 增至 60。\textbf{结论}：瓶颈不在「推理时缺少颜色表文字」，而在视觉消歧与 drill 策略。
+
+另从 step 0 训练 \texttt{lora\_b2\_no\_type\_full}（训练期 \texttt{full} prompt），最优 strict 仅约 \textbf{26\%@400}，远低于 \texttt{vision\_only\_no\_type} 的 45\%，说明 \texttt{colour-map} 文字先验无法替代视觉消歧能力，且可能引入统计捷径。
+
+\subsection{模块 3：最小化修复}
+\label{sec:b3}
+
+\subsubsection{任务与数据}
+
+模块 3 在模块 2 定位之后，给定双图裁剪、目标 CSS 片段与候选属性集合，由 VLM 输出最小修复 XML：
+\begin{verbatim}
+<repair>
+  <property>属性名</property>
+  <old_value>修改前值</old_value>
+  <new_value>修改后值</new_value>
+</repair>
+\end{verbatim}
+专用数据集 \texttt{dataset-b3/}（第~\ref{sec:dataset} 节）规模约训练 \textbf{98\,840} / 验证 \textbf{28\,240} / 测试 \textbf{14\,120} 条。B3-v0 默认 \texttt{vision\_only} prompt：\textbf{不}将 \texttt{defect-type} 与 \texttt{candidates} 列表写入 prompt，仅在解码阶段用 \texttt{candidates} 约束 \texttt{property} 词表（与模块 2 的 colour 约束同级）。
+
+\subsubsection{训练配置与主结果}
+
+B3-v0--v2 与模块 2 同档（QLoRA $r{=}8$，\texttt{image\_max\_pixels=262144}，\texttt{eval\_b3\_strict\_acc} 选模）；\textbf{B3-v3} 起采用 $r{=}16$ 验证容量瓶颈。\textbf{逐步曲线、eval 故障修复过程与过拟合解读}见第~\ref{sec:full_log} 节表~\ref{tab:b3_curve_full}。主 run（B3-v0）关键 eval 摘要如下：
+
+\begin{table}[!htbp]
+    \centering
+    \caption{方案 B 模块 3 B3-v0 微调结果（验证 200 条，property 约束解码）}
+    \label{tab:b3_runs}
+    \small
+    \begin{tabular}{lcccc}
+        \toprule
+        step & strict & property & old & new \\
+        \midrule
+        300 & \textbf{46.5\%} & 92.0\% & 65.0\% & 48.0\% \\
+        400 & 38.0\% & 90.5\% & 54.5\% & 41.5\% \\
+        700--800 & $\approx$8\% & $\approx$89\% & $\approx$53\% & $\approx$9\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{要点}：（1）B3-v0 step 300 的 46.5\% 与独立 200 条复跑（49.0\%）一致；（2）继续全 epoch 训练引发过拟合（step 800 strict $\approx$8\%）；（3）$r{=}8$ 档位 v1/v2 止于 47.0\%；（4）\textbf{B3-v3} 将 strict 提升至 \textbf{57.0\%@200}，为当前生产最优（表~\ref{tab:b3_iter}）。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{模块 3 微调迭代汇总（验证 200 条，property 约束）}
+    \label{tab:b3_iter}
+    \small
+    \begin{tabular}{lcccp{4.2cm}}
+        \toprule
+        变体 & 策略 & 最优 step & strict & 判定 \\
+        \midrule
+        B3-v0 & 全 epoch & 300 & 46.5\% & 后期崩溃 \\
+        B3-v1 & 低 lr 短跑 & 400 & 47.0\% & $r{=}8$ 边际 +0.5pp \\
+        B3-v2 & new\_value 加权 & 100/300/400 & 47.0\% & 阴性，$r{=}8$ 封顶 \\
+        B3-v3 & $r{=}16$ 重训+加权 & 200 & \textbf{57.0\%} & \textbf{部署 slot\_3} \\
+        B3-v4 & v3@200 精修 & --- & 进行中 & 目标 $>$57\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsubsection{错例分析（step 300）}
+
+在最优权重上对验证前 200 条做生成式错例分析（\texttt{analyze\_b3\_errors.py}）；可视化样例见图~\ref{fig:b3_errors}。错误结构：\textbf{ok 49\%}；\textbf{old\_and\_new 25.5\%}（属性对、两值皆错）；\textbf{new\_only 17\%}（属性与 old 对、new 错）；\textbf{property\_wrong 7\%}。典型模式包括：（1）\texttt{padding} 与 \texttt{margin}/\texttt{justify-content} 混淆；（2）数值接近但错误（如 \texttt{0 20px}$\to$\texttt{0 25px}）；（3）四值 CSS 简写与金标不一致（如 \texttt{15px 20px 15px 20px}$\to$\texttt{15px 20px}）。该子集以 \texttt{layout} 为主（196/200），全验证分布需后续分层 eval 补充。
+
+\subsubsection{B3-v1 / B3-v2 / B3-v3 迭代实验}
+
+针对 B3-v0 过拟合，我们完成多轮迭代：（1）\textbf{B3-v1} 低 lr 短跑，\textbf{47.0\%@400}；（2）\textbf{B3-v2} \texttt{new\_value} 加权，$r{=}8$ 下阴性；（3）\textbf{B3-v3} $r{=}16$ 从基座重训，\textbf{57.0\%@200}，相对 v1 \textbf{+10pp}；（4）\textbf{B3-v4} 从 v3@200 低 lr 精修进行中。v0--v2 曲线见表~\ref{tab:b3_v1_curve}、\ref{tab:b3_v2_curve}；v3 见表~\ref{tab:b3_v3_curve}。
+
+\subsubsection{权重部署}
+
+三台微调槽位（5090 与 4090D 路径一致）已更新：
+\begin{itemize}
+    \item \texttt{slot\_1}：方案 A Plan B（\texttt{eval\_loss$\approx$1.503@200}）；
+    \item \texttt{slot\_2}：\texttt{lora\_b2\_no\_type}（strict 45\%@1500）；
+    \item \texttt{slot\_3}：\texttt{lora\_b3\_v3}（strict \textbf{57.0\%@200}；权重路径 \texttt{outputs/lora\_b3\_v3/checkpoint-200}，\textbf{勿用}输出根目录 adapter）。
+\end{itemize}
+推理说明见 \texttt{docs/FINETUNED\_MODEL\_INFERENCE.md}。
+
+\subsection{推理时闭环与代码回滚}
+
+与 ReLook、AI Scientist-v2 等「训练有视觉反馈、推理开环」的工作不同，VisualFix 在完整 pipeline 中保持「修复$\to$再渲染$\to$ VLM 验证」，失败则回滚，避免错误补丁累积。
+
+\subsection{针对方案 A 问题的对应关系}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{方案 B 对方案 A 瓶颈的针对性}
+    \label{tab:pipeline_fix}
+    \begin{tabular}{lp{5.2cm}p{5.2cm}}
+        \toprule
+        方案 A 问题 & 方案 B 设计 & 状态 \\
+        \midrule
+        忽略视觉、读 HTML 捷径 & 模块 2 仅双图，无全量 HTML & \textbf{部分验证}（无 HTML 输入） \\
+        行号/类型/补丁联合塌缩 & 分字段 XML + 查表 & \textbf{已验证}（去 type 后 strict 25\%$\to$45\%） \\
+        单指标 strict 全否 & B2 分解 colour/drill & \textbf{已实现}（模块 2 约 45\%） \\
+        模块 3 属性级补丁 & repair XML + 约束解码 & \textbf{已验证}（v3 57.0\%@200；$r{=}8$ 档位止于 47\%） \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ============================================================
+\section{消融实验与 RQ 对照}
+\label{sec:ablation_rq}
+% ============================================================
+
+本节汇总五组研究问题（RQ1--RQ5）对应的消融实验包。L1 离线评测在 \texttt{yzy/scripts/} 调度；L2 系统评测调用 \texttt{yx/scripts/batch\_pipeline\_eval.py}，评测 case 来自 \texttt{dataset-a\_test}（第~\ref{sec:dataset} 节），API 对照由 \texttt{batch\_api\_eval.py} 执行。2026-06-10 在 5090 完成主消融包（Track A/B）；2026-06-12 补跑 pending L1 项；\textbf{2026-06-13--15} 完成 C2（Pipeline Fix Rate@$K$，$n{=}200$）与 A1（API 端到端，$n{=}200$）；A2/C3\textbf{进行中}。
+
+\subsection{L1 离线消融结果（已完成）}
+
+表~\ref{tab:ablation_l1_results} 汇总 L1 数字（生成式 strict；默认 $n{=}200$，另注除外）。生产权重已冻结为 \texttt{slot\_2}（B2 no\_type@1500）与 \texttt{slot\_3}（B3-v3@200）。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{L1 离线消融主结果（5090，\texttt{slots\_final}，2026-06-10）}
+    \label{tab:ablation_l1_results}
+    \small
+    \begin{tabular}{@{}llcccp{3.5cm}@{}}
+        \toprule
+        RQ & 实验 & 模块 & split & strict & 要点 \\
+        \midrule
+        RQ3 & A4 零样本 VLM & B2 & val & \textbf{7.0\%} & colour 13.5\%，drill 28\% \\
+        RQ3 & A4 零样本 VLM & B3 & val & \textbf{4.0\%} & property 79\%，new 仅 4\% \\
+        RQ3 & A5 纯文本 & B3 & val & \textbf{2.5\%} & $n{=}200$，无图无 LoRA \\
+        RQ3 & B1b 微调 & B2 & val & \textbf{41.0\%} & slot\_2；与选模 45\% 同 split \\
+        RQ3 & B2b 微调 & B3 & val & \textbf{57.5\%} & slot\_3；与选模 57\% 一致 \\
+        RQ3 & B1 微调 & B2 & test & \textbf{60.0\%} & held-out 泛化 \\
+        RQ3 & B2 微调 & B3 & test & \textbf{60.0\%} & held-out 泛化 \\
+        RQ3 & B3 + defect-type prompt & B3 & val & \textbf{56.0\%} & $n{=}200$，非生产；低于 57.5\% \\
+        RQ3 & B3 + candidates prompt & B3 & val & \textbf{52.0\%} & $n{=}200$，非生产 \\
+        RQ3 & B3 无 property 约束 & B3 & val & \textbf{57.5\%} & 与生产一致 \\
+        RQ3 & D1 API \texttt{qwen-vl-max} & B2 & val & \textbf{32.0\%} & 同 prompt；L1 API \\
+        RQ3 & D2 API \texttt{qwen-vl-max} & B3 & val & \textbf{5.5\%} & 同 prompt；L1 API \\
+        RQ3 & D3 API \texttt{qwen3.6-plus} & B2/B3 & val & \textbf{31\%} / \textbf{7.5\%} & $n{=}200$；见表~\ref{tab:api_vs_qlora} \\
+        RQ4 & FR-L1 联合 strict & B2$\land$B3 & val & \textbf{19.5\%} & index 配对 $n{=}200$ \\
+        RQ5 & B4 视觉消融（含 CSS） & B2/B3 & val & 0\% / 80\% & 各 10 index，\texttt{same\_parsed} \\
+        RQ5 & B4b 仅双图（无 CSS） & B3 & val & \textbf{20\%} & 同 B4 index；视觉依赖上升 \\
+        RQ4 & FR-L1 case-id 配对 & B2$\land$B3 & val & \textbf{10.5\%} & 键覆盖不足；主用 index 19.5\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{B3 生产配置 vs prompt/约束对照（validation $n{=}200$，同一 \texttt{slot\_3}）}
+    \label{tab:b3_prompt_ablation}
+    \small
+    \begin{tabular}{@{}lcccp{4.2cm}@{}}
+        \toprule
+        配置 & strict & 相对生产 & 结论 \\
+        \midrule
+        生产：\texttt{vision\_only} + constrain & \textbf{57.5\%} & — & 部署默认 \\
+        + defect-type prompt & 56.0\% & $-$1.5pp & 线上去掉 type 合理 \\
+        + candidates 写入 prompt & 52.0\% & $-$5.5pp & 约束宜在解码而非 prompt \\
+        去掉 property 约束 & 57.5\% & $0$pp & 约束不伤害 strict \\
+        纯文本（A5） & 2.5\% & — & 必须用 VLM+视觉 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{通用 API 大模型 vs 7B QLoRA（L1，validation $n{=}200$，相同 XML prompt）}
+    \label{tab:api_vs_qlora}
+    \small
+    \begin{tabular}{@{}lcccc@{}}
+        \toprule
+        模块 & 本地 7B 零样本 & API vl-max & API 3.6-plus & \textbf{QLoRA} \\
+        \midrule
+        B2 strict & 7\% & 32\% & 31\% & \textbf{41\%} \\
+        B3 strict & 4\% & 5.5\% & 7.5\% & \textbf{57.5\%} \\
+        \bottomrule
+    \end{tabular}
+    \par\smallskip
+    {\footnotesize B3 分项（strict 瓶颈）：3.6-plus 的 \texttt{property}${=}85\%$、\texttt{new\_value}${=}9\%$；vl-max \texttt{new\_value}${=}5.5\%$；QLoRA \texttt{new\_value}${=}58\%$。评测脚本 \texttt{vlm\_api\_client.py}，\textbf{不经过} \texttt{yx} Pipeline。}
+\end{table}
+
+\paragraph{RQ3 解读。}
+零样本 strict 仅 4\%--7\%，纯文本 $n{=}200$ 仅 \textbf{2.5\%}（表~\ref{tab:b3_prompt_ablation}），表明 B3 不能退化为无图文本推理。微调后 validation 为 41\%/57.5\%，test 为 60\%/60\%，\textbf{相对本地零样本提升约 6--15 倍}。对照 DashScope 通用视觉 API（表~\ref{tab:api_vs_qlora}）：7B QLoRA 在 B2 领先 API 约 \textbf{9--10pp}，B3 上为\textbf{数量级}差距；API 常能猜对 \texttt{property} 但 \texttt{new\_value} 仅个位数命中。进一步，B3 生产 prompt（57.5\%）\textbf{优于} defect-type（56\%）与 candidates 写入 prompt（52\%），与训练期「解码约束而非堆叠 prompt 字段」一致；去掉 property 约束不降低 strict（仍 57.5\%）。
+
+\paragraph{RQ4 联合 strict（FR-L1）。}
+\textbf{主数字}：按全局行号（\texttt{pair\_mode=index}）配对 B2/B3 各 200 条\footnote{B2/B3 validation 总行数分别为 33116/28240；假设前 200 个全局 index 语义对齐。}：同批 $p_{B2}{=}41\%$、$p_{B3}{=}57.5\%$，\textbf{联合 strict $p_{\text{joint}}{=}19.5\%$}，与同批独立乘积 $\approx 23.6\%$ 接近。补充实验以 \texttt{selector|propagation} 硬配对（\texttt{joint\_strict\_case\_id.json}）：在扫描 5000 行 B2 时键覆盖率仅约 20\%，配对后 B3 strict 降至 26\%，联合 strict 仅 \textbf{10.5\%}——说明 case-id 键选取敏感，\textbf{不宜替代} index 配对作主结论。上述均为离线模块串联，不含 Playwright 色块注入。
+
+\paragraph{RQ5 视觉消融。}
+B2 批量 B4：换无关图后 \textbf{解析相同率 ${=}0\%$}，定位强依赖双图。B3 在\textbf{含 CSS 片段}时 B4 相同率为 \textbf{80\%}，多数样本换图仍输出不变，表明模型可借助代码片段；\textbf{去掉 CSS（B4b，\texttt{images\_only}）}后相同率降至 \textbf{20\%}，说明双图与片段\textbf{互补}——仅靠视觉不足以支撑生产级修复，但视觉并非可忽略。结合表~\ref{tab:b3_prompt_ablation} 纯文本 2.5\%，RQ5 支持「VLM + 最小 CSS 片段 + 解码约束」的生产配置，而非更简单 prompt 或纯模态消融。
+
+\subsection{理论 Fix Rate 与 L1--L2 落差（RQ4）}
+
+在模块级 strict 取 validation 部署值 B2 41\%、B3 57.5\% 时，\textbf{独立乘积}单轮成功率 $p_{\text{ind}} \approx 0.257$（25.7\%），闭环复利 $\text{FixRate@}K = 1-(1-p_{\text{ind}})^K$ 得 $K{=}5$ 约 \textbf{77.3\%}、$K{=}10$ 约 94.8\%。但 L1 \textbf{联合 strict}（同批 index 配对）仅 \textbf{19.5\%}，外推得 $K{=}5$ 约 \textbf{66.2\%}、$K{=}10$ 约 88.6\%——\textbf{不宜}将独立乘积 77\% 当作系统预期。L2 实测（表~\ref{tab:fix_rate_headline}）进一步降至 4.5\% / 10.0\% / 17.0\%，说明全页 Playwright 注入、验证器判决与多轮非 i.i.d. 串联会显著拉低可用率。
+
+\subsection{L2 系统评测结果（C2 / A1）}
+
+在 \texttt{dataset-a\_test}（200 条，四类各 50，seed=42）上，微调 Pipeline 批评估（C2，600 runs）测得 Fix Rate@1/5/10 为 \textbf{4.5\% / 10.0\% / 17.0\%}（9/20/34 cases）；36 条 case 曾在某轮修成功，163 条三轮均失败。Qwen API 端到端（A1，$K{=}1$）Fix Rate 为 \textbf{4.0\%}（8/200），与 Pipeline@$K{=}1$ 同量级，均远低于 L1 外推。块间 Fix Rate 方差主要来自块内未按类型分层与小样本 $n{=}20$ 波动，层叠错误类型最难。
+
+\subsection{RQ $\times$ 实验对照表}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{五 RQ 消融实验对照（2026-06-12 更新）}
+    \label{tab:ablation_rq_matrix}
+    \scriptsize
+    \begin{tabular}{@{}clllp{2.4cm}@{}}
+        \toprule
+        RQ & 实验 ID & 层级 & 指标 & 结果 \\
+        \midrule
+        RQ1 & API-RQ1 (A1) & L2 & Fix Rate (Qwen API e2e) & \textbf{4.0\%}（$n{=}200$） \\
+        RQ1 & API-PIPE (A2) & L2 & Fix Rate (全 API Pipeline) & \textit{进行中} \\
+        RQ1 & RQ1-FINAL & L2 & API vs finetuned@$K{=}5$ & \textit{进行中} \\
+        RQ2 & RQ2-L2 (C3) & L2 & 方案 A vs Pipeline@$K{=}5$ & \textit{进行中} \\
+        RQ3 & ZA-VLM & L1 & B2/B3 strict (零样本) & 7\% / 4\% \\
+        RQ3 & ZA-TEXT & L1 & B3 strict (纯文本) & 2.5\% ($n{=}200$) \\
+        RQ3 & ZA-API-VL & L1 & B2/B3 strict (vl-max) & 32\% / 5.5\% \\
+        RQ3 & ZA-API-36 & L1 & B2/B3 strict (3.6-plus) & 31\% / 7.5\% \\
+        RQ3 & B1/B2 & L1 & 微调 strict (val/test) & 41/57.5\% / 60\% \\
+        RQ4 & FR-L1 & L1 & joint strict (配对) & \textbf{19.5\%} ($n{=}200$) \\
+        RQ4 & FR-L2 (C2) & L2 & Fix Rate@$K$ 曲线 & \textbf{4.5\% / 10.0\% / 17.0\%} \\
+        RQ5 & VIS-B4 & L1 & B2/B3 same\_parsed（含 CSS） & \textbf{0\%} / 80\% \\
+        RQ5 & VIS-B4b & L1 & B3 same\_parsed（仅双图） & \textbf{20\%} \\
+        RQ5 & B3-PROMPT & L1 & 生产 vs type/candidates & 57.5\% / 56\% / 52\% \\
+        RQ5 & PLAN-A & L1 & 方案 A 视觉消融 & strict$=0$（第~\ref{sec:exp} 节） \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{Fix Rate Headline：L1 外推 vs L2 实测（\texttt{dataset-a\_test}，$n{=}200$）}
+    \label{tab:fix_rate_headline}
+    \small
+    \begin{tabular}{@{}lcccc@{}}
+        \toprule
+        $K$ & 独立乘积外推 & L1 联合外推 & L2 实测（C2） & 备注 \\
+        \midrule
+        1 & 25.7\% & 19.5\% & \textbf{4.5\%} & 开环；A1 API 4.0\% \\
+        5 & 77.3\% & 66.2\% & \textbf{10.0\%} & 报告核心 headline \\
+        10 & 94.8\% & 88.6\% & \textbf{17.0\%} & 扩展 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{执行与产物}（5090）：L1 见 \texttt{outputs/ablation\_study/}（\texttt{rq3\_zeroshot\_vs\_finetuned.json}、\texttt{joint\_strict\_case\_id.json} 等）；L2 C2 见 \texttt{a\_test\_block20\_20260613\_220035/}（\texttt{fix\_rate\_vs\_k.json}、\texttt{records.jsonl}）；A1 见 \texttt{a\_test\_a1\_api\_end2end\_followup\_20260615\_091317/}。
+
+% ============================================================
+\section{与开题实验计划的进展对照}
+\label{sec:progress}
+% ============================================================
+
+开题定义五组研究问题（RQ），下表说明期末阶段的完成度。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{开题 RQ 与当前进展}
+    \label{tab:rq}
+    \small
+    \begin{tabular}{@{}lp{7.5cm}c@{}}
+        \toprule
+        RQ & 内容 & 状态 \\
+        \midrule
+        RQ1 & 相对 Qwen API 基线 + Pixelmatch & A1 \textbf{4.0\%}（200 条）；A2 进行中 \\
+        RQ2 & 方案 A vs 方案 B 完整 pipeline & C3 进行中；A strict$=0$（L1） \\
+        RQ3 & 微调 vs 零样本/通用 API & \textbf{已完成}：QLoRA $>$ vl-max/3.6-plus（表~\ref{tab:api_vs_qlora}） \\
+        RQ4 & 闭环 $K{=}5$ vs 开环 $K{=}1$ & FR-L1 19.5\%；\textbf{FR-L2} 4.5\%/10\%/17\% \\
+        RQ5 & 颜色编码定位 vs 模型直接猜 HTML & B2/B3 视觉+prompt 对照已完成（表~\ref{tab:ablation_l1_results}、\ref{tab:b3_prompt_ablation}） \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\textbf{方案 A} 难以建立视觉--代码对齐；\textbf{方案 B} L1 消融已完成：validation 41\%/57.5\%，test 60\%，联合 strict 19.5\%；7B QLoRA \textbf{优于} DashScope 通用 API。L2 揭示\textbf{模块 strict $\neq$ 系统 Fix Rate}：C2 仅 4.5\%--17\%，远低于 L1 联合外推；A1 API 4\% 表明通用 API 端到端亦难胜任。C3（微调 Pipeline vs 方案 A）与 A2 续跑完成后更新 RQ1/RQ2 终稿。\textbf{开题承诺与期末实现的逐项对照见附录~\ref{app:proposal_vs_final}；40+ 项实验的完整索引见附录~\ref{app:experiment_inventory}。}
+
+% ============================================================
+\section{系统实现与团队分工}
+\label{sec:system_impl}
+% ============================================================
+
+\subsection{系统实现（\texttt{yx} 仓库）}
+
+\texttt{/root/yx} 提供 VisualFix \textbf{推理时运行时}：在线 Playwright 渲染、分层定位、闭环验证、模型适配与 React 调试界面，并与 \texttt{yzy} 中训练的三槽位 LoRA 权重对接。数据集侧的离线渲染见第~\ref{sec:dataset} 节。
+
+\paragraph{Pipeline 编排（\texttt{pipeline.py}）。}
+串联渲染 $\to$ B2 定位 $\to$ B3 修复 $\to$ VLM 验证；失败回滚 CSS 并迭代至 $K$ 轮上限。批评估入口 \texttt{batch\_pipeline\_eval.py} 支持分块 checkpoint 与 Fix Rate 汇总；C2/A1/A2/C3 的调度与结果分析见第~\ref{sec:ablation_rq} 节。
+
+\paragraph{渲染与溯源（\texttt{render\_engine.py}、\texttt{tracer.py}）。}
+Playwright 确定性截图；\texttt{tracer} 按 DOM 路径注入颜色 outline 并维护 \texttt{colour-map}，供 B2 模型查表定位，避免从全页 HTML 猜行号。
+
+\paragraph{模型池与服务（\texttt{vlm\_model\_pool.py}、FastAPI）。}
+加载 \texttt{slot\_1/2/3} LoRA adapter，按任务路由推理；HTTP API 以 NDJSON 流推送各阶段事件，便于前端与批脚本消费。
+
+\paragraph{前端（React + Vite）。}
+提供 case 加载、阶段可视化与人工抽检界面，用于课程 Demo 与调试。
+
+\subsection{团队分工}
+
+三人分工如下（细节见各节；可核对条目数见表~\ref{tab:workload_by_member}）：
+
+\begin{itemize}
+    \item \textbf{杨正宇}：方案 A/B 全部 QLoRA 微调（8+ run）与 \texttt{slot\_1/2/3} 部署；\texttt{yzy} 训练/评测管线（strict 回调、加权 loss、Parquet 消息构造、\texttt{ablation\_runner.py}、\texttt{batch\_api\_eval.py} 等）；L1 离线消融 20+ 项设计与执行；L2 队列脚本（C2/A1/A2/C3）调度；
+    \item \textbf{张博然}：全部训练/评测数据的构建、缺陷注入、处理与 Playwright 渲染（第~\ref{sec:dataset} 节、表~\ref{tab:dataset_inventory}）：\texttt{dataset-ori}、\texttt{dataset-b2/b3}、方案 A Parquet、\texttt{dataset-a\_test} 等；三代数据方案迭代与 schema 设计；
+    \item \textbf{余鑫}：\texttt{yx} 推理时运行时系统——\texttt{render\_engine.py}、\texttt{tracer.py}、\texttt{pipeline.py}、模型适配层、FastAPI NDJSON 流式接口、React 前端及 \texttt{batch\_pipeline\_eval.py}（第~\ref{sec:system_impl} 节）；\texttt{yx\_ablation} L2 评测环境维护。
+\end{itemize}
+
+\subsection{仓库结构（摘要）}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{主要代码与文档路径}
+    \begin{tabular}{ll}
+        \toprule
+        路径 & 说明 \\
+        \midrule
+        \texttt{/root/yzy/lora\_a/} & 训练入口与 \texttt{config.json} \\
+        \texttt{yzy/training/} & 加权 CE、strict eval、消息构造 \\
+        \texttt{yzy/data/parquet\_html\_repair.py} & Parquet 加载与训练消息构造 \\
+        \texttt{scripts/vision\_ablation.py} & 方案 A 视觉消融 \\
+        \texttt{yzy/lora\_b2\_no\_type/} & 模块 2 主训练入口 \\
+        \texttt{scripts/analyze\_b2\_no\_type\_errors.py} & 错例分层分析 \\
+        \texttt{scripts/b2\_image\_stages.py} & 训练图像阶段导出 \\
+        \texttt{yzy/lora\_b3/} & 模块 3 B3-v0 训练入口 \\
+        \texttt{yzy/lora\_b3\_v1/} & 模块 3 B3-v1 短跑微调 \\
+        \texttt{yzy/lora\_b3\_v2/} & 模块 3 B3-v2 new\_value 加权 \\
+        \texttt{yzy/lora\_b3\_v3/} & 模块 3 B3-v3 $r{=}16$ 重训（57\%） \\
+        \texttt{yzy/lora\_b3\_v4/} & 模块 3 B3-v4 从 v3@200 精修 \\
+        \texttt{yzy/training/b3\_loss\_weights.py} & B3 字段加权 loss \\
+        \texttt{scripts/analyze\_b3\_errors.py} & 模块 3 错例分析 \\
+        \texttt{scripts/build\_course\_report\_error\_figures.py} & 报告错例图合成 \\
+        \texttt{scripts/build\_ce\_strict\_curve\_figures.py} & CE vs strict 双曲线图 \\
+        \texttt{docs/course\_report/figures/} & 报告插图（B2/B3 错例 PNG） \\
+        \texttt{docs/CHANGELOG\_LORA\_B2.md} & 模块 2 实验说明 \\
+        \texttt{docs/CHANGELOG\_LORA\_B3.md} & 模块 3 实验说明 \\
+        \texttt{docs/FINETUNED\_MODEL\_INFERENCE.md} & 三槽位部署与推理 \\
+        \texttt{docs/LORA\_A\_RUN\_REPORT\_20260603.md} & 方案 A 实验日志 \\
+        \texttt{docs/course\_report/} & 本 LaTeX 报告 \\
+        \texttt{/root/yx/pipeline.py} & 系统 Pipeline 编排 \\
+        \texttt{/root/yx/render\_engine.py} & Playwright 渲染 \\
+        \texttt{/root/yx/tracer.py} & 颜色分层定位 \\
+        \texttt{/root/yx/vlm\_model\_pool.py} & 三槽位模型池 \\
+        \texttt{/root/yx/scripts/batch\_pipeline\_eval.py} & L2 Fix Rate 批评估 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{运行说明（节选）}
+
+训练（AutoDL 5090，bjb1）：
+\begin{verbatim}
+ssh -p 31920 root@connect.bjb1.seetacloud.com
+cd /root/yzy/lora_a && bash run.sh
+\end{verbatim}
+
+推理 / 消融（AutoDL 4090D，bjb2）：
+\begin{verbatim}
+ssh -p 29593 root@connect.bjb2.seetacloud.com
+# 方案 A
+python scripts/vision_ablation.py \
+  --adapter .../finetuned_models/slot_1/lora_adapter ...
+# 模块 2
+python scripts/infer_lora_b2_localize_no_type.py \
+  --adapter .../finetuned_models/slot_2/lora_adapter ...
+# 模块 3 错例分析
+python scripts/analyze_b3_errors.py \
+  --adapter .../finetuned_models/slot_3/lora_adapter ...
+\end{verbatim}
+
+\textbf{【请填写 GitHub 仓库公开链接】}；README 需包含环境、数据路径说明与 Demo 录屏链接（课程要求 3--5 分钟）。
+
+% ============================================================
+\section{反思与展望}
+\label{sec:reflect}
+% ============================================================
+
+\subsection{模型局限}
+
+\begin{enumerate}
+    \item \textbf{视觉--代码对齐未建立}：消融表明 7B VLM 在端到端设定下可走 HTML 捷径；
+    \item \textbf{严格指标与生成质量脱节}：CE 下降不代表 strict 提升；
+    \item \textbf{自回归多字段联合}：type 错误则行号与补丁难以同时正确；
+    \item \textbf{合成数据与真实页面差距}：真实站点 DOM/CSS 更复杂，需后续验证。
+\end{enumerate}
+
+\subsection{AGI 视角下的潜力与瓶颈}
+
+通用多模态智能体需在\textbf{感知}（看图）、\textbf{ grounding}（对应到符号/代码）、\textbf{行动}（生成可执行补丁）三环节上均可靠。VisualFix 表明：在专用数据上微调后，\textbf{感知环节仍可能未被激活}，而符号输出（格式正确的 type/行）会制造「表面进展」的错觉。Pipeline 化是缓解该问题的经典工程路径，但是否足够仍需模块级消融验证。
+
+\subsection{后续工作与可选微调方向}
+\label{sec:future_tune}
+
+\paragraph{已完成的 B3 迭代结论。}
+在 $r{=}8$ 档位，B3-v1/v2 止于 47.0\% strict，B3-v2 加权 loss 为阴性。\textbf{B3-v3} 将 LoRA 扩至 $r{=}16$ 并从基座重训后取得 \textbf{57.0\%@200}（+10pp），表明此前瓶颈主要为\textbf{适配器容量}而非单纯 loss 设计。B3-v4 正从 v3@200 低 lr 精修，检验能否再突破 57\%。
+
+\paragraph{若继续追求更高 strict，按预期收益排序的可选方向。}
+\begin{enumerate}
+    \item \textbf{Pipeline 端到端 Fix Rate}（\textbf{最高 ROI}）：模块 2$\to$3 串联 + Playwright 再渲染；单模块 strict 57\% 仍不等于流水线可用，但为系统验证提供更强模块 3 基座。
+    \item \textbf{模块 3 视觉必要性消融}：已完成 B4/B4b 与 A5 纯文本（2.5\%）；B4b 将 \texttt{same\_parsed} 从 80\% 降至 20\%，见第~\ref{sec:ablation_rq} 节。
+    \item \textbf{模块 2 多色消歧}：B2-v3 对 \texttt{n\_colours$\geq$2} 过采样 + \texttt{drill} 加权（B2-v2 已证单纯续训无效）。
+    \item \textbf{模块 3 推理期辅助}：对 \texttt{new\_value} 做\textbf{格式归一化}后处理（v3 后 new 约 57\%，old 约 68\%，仍有提升空间）。
+    \item \textbf{数据侧}：CSS 简写/四值格式对齐增强、\texttt{layout} 以外 defect 分层增广。
+    \item \textbf{零样本/通用 API 对照}（RQ3）：已完成——本地 7B 零样本、\texttt{qwen-vl-max}、\texttt{qwen3.6-plus} 与 QLoRA 同 strict 对比（表~\ref{tab:api_vs_qlora}）。
+\end{enumerate}
+
+\begin{itemize}
+    \item 串联模块 2$\to$3 推理闭环与 Playwright 验证；Demo 视频与典型案例可视化；
+    \item 模块 2/3 分层 eval、B2/B3 视觉消融；
+    \item B3-v4 结果出炉后更新 \texttt{slot\_3} 与报告终稿。
+\end{itemize}
+
+% ============================================================
+\section{项目规模与交付总览}
+\label{sec:workload}
+% ============================================================
+
+本节以\textbf{可核查数字}汇总 VisualFix 自开题至结题阶段的实验与工程投入。细目见附录~\ref{app:proposal_vs_final}--\ref{app:engineering_deliverables}。
+
+\subsection{核心规模指标}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{VisualFix 项目规模与投入摘要（2026-04 开题 $\to$ 2026-06 结题）}
+    \label{tab:workload_summary}
+    \small
+    \begin{tabular}{@{}lrp{7.5cm}@{}}
+        \toprule
+        维度 & 数量 & 说明 \\
+        \midrule
+        独立实验任务 & $\geq$ 42 项 & L1 离线 24 项 + L2 系统 4 项 + 训练迭代 8+ 项 + 早期试探若干（附录~\ref{app:experiment_inventory}） \\
+        结构化训练样本 & $\geq$ 16 万条 & B2 层样本 $\sim$10 万 + B3 $\sim$14 万 + 方案 A 5 万（表~\ref{tab:dataset_inventory}） \\
+        L1 strict 评测调用 & $\geq$ 3200 次 & 多数任务 $n{=}200$，含 val/test 双 split 与 API 对照 \\
+        L2 系统 runs & $\geq$ 1000 & C2 600 runs 已完成；A1 200 + A2/C3 续跑中 \\
+        QLoRA 训练 run & 8+ & 方案 A$\times$2、B2$\times$3、B3 v0--v4$\times$5+ \\
+        GPU 实例 & 2 台 & 5090 微调/L2；4090D 推理部署 \\
+        C2 单批墙钟 & $\sim$33.6\,h & 600 runs + Playwright 渲染 + 三槽位推理 \\
+        代码仓库 & 3 个 & \texttt{yzy}、\texttt{yx}、\texttt{yx\_ablation} \\
+        实验文档 & 10+ 篇 & CHANGELOG、PIPELINE、RUN\_REPORT、本报告等 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{按成员可核对交付}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{团队分工与可核对交付物}
+    \label{tab:workload_by_member}
+    \small
+    \begin{tabular}{@{}lp{9.5cm}@{}}
+        \toprule
+        成员 & 主要交付（节选） \\
+        \midrule
+        杨正宇 & 8+ 轮 QLoRA 训练；三槽位部署；strict/加权 loss 训练回调；L1 消融脚本包（\texttt{analyze\_*}、\texttt{pipeline\_joint\_strict}、\texttt{vision\_ablation\_*}）；L2 \texttt{batch\_api\_eval} 与队列脚本；错例/曲线自动出图 \\
+        张博然 & 三代数据方案迭代；\texttt{dataset-ori/b2/b3} 全管线；方案 A 5 万 Parquet；\texttt{dataset-a\_test} 200 条 L2 集；多进程 Playwright 离线渲染 worker \\
+        余鑫 & \texttt{yx} Pipeline 编排与闭环验证；颜色分层 \texttt{tracer}；Playwright \texttt{render\_engine}；三槽位 \texttt{vlm\_model\_pool}；FastAPI NDJSON + React 前端；\texttt{batch\_pipeline\_eval} 与 checkpoint 续跑 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{实验层级与正文索引}
+
+\begin{itemize}
+    \item \textbf{L0 训练迭代}：第~\ref{sec:full_log} 节（方案 A 三轮、B2 六轮、B3 五版）；
+    \item \textbf{L1 离线消融}：第~\ref{sec:ablation_rq} 节 + 附录~\ref{app:experiment_inventory} 表~\ref{tab:exp_l1_inventory}；
+    \item \textbf{L2 系统评测}：第~\ref{sec:ablation_rq} 节 C2/A1 + 附录表~\ref{tab:exp_l2_inventory}；
+    \item \textbf{开题对照}：第~\ref{sec:progress} 节 + 附录~\ref{app:proposal_vs_final}。
+\end{itemize}
+
+% ============================================================
+\section{结论}
+% ============================================================
+
+VisualFix 按开题设计完成训练、系统实现与分层评测：方案 A 端到端基线表明 CE 可下降但 strict 为 0，视觉消融证明模型忽略截图；方案 B L1 上模块 2/3 达 41\%/57.5\% strict，联合 19.5\%，7B QLoRA 显著优于通用 API。L2 系统评测给出\textbf{更重要}的结论：Pipeline Fix Rate@1/5/10 仅 \textbf{4.5\% / 10.0\% / 17.0\%}，远低于 L1 联合外推（19.5\% / 66.2\% / 88.6\%），说明\textbf{离线模块指标不能外推为端到端可修复率}；Qwen API 端到端 4.0\% 与本地 Pipeline@$K{=}1$ 同量级。Pipeline 化、strict 选模与任务拆分方向正确；A2/C3 续跑完成后将更新 RQ1/RQ2 系统级对比。完整实验清单与开题演进对照见附录~\ref{app:proposal_vs_final}--\ref{app:engineering_deliverables}。
+
+% ============================================================
+\appendix
+% ============================================================
+
+\section{研究计划演进与实现对照}
+\label{app:proposal_vs_final}
+
+本附录逐项对照 2026-04-09 开题报告（\texttt{Proposal/main.tex}）与 2026-06 结题实现。\textbf{「深化」}表示在开题框架内超额完成或经实验证据调整方向，并非偏离题目。
+
+\begin{table}[!htbp]
+    \centering
+    \caption{开题计划与期末实现对照（摘要）}
+    \label{tab:proposal_vs_final}
+    \footnotesize
+    \begin{tabular}{@{}p{2.2cm}p{3.8cm}p{3.8cm}p{3.5cm}@{}}
+        \toprule
+        维度 & 开题计划 & 期末实现 & 深化 / 变更说明 \\
+        \midrule
+        总体架构 & 方案 A 端到端 + 方案 B Pipeline 双轨 & 双轨均已实现并部署三槽位 & 方案 A 作对照基线；主线转方案 B \\
+        数据构造 & 程序化注入四类 CSS 缺陷 + gold & 三代迭代至 B2/B3 拆分 schema（第~\ref{sec:dataset} 节） & 淘汰 WebSight/行级方案；新增 $\sim$16 万条结构化样本 \\
+        模块 2 & 颜色编码 DOM 分层定位 & \texttt{lora\_b2\_no\_type} @1500，strict 41\%（val）/ 60\%（test） & 6 轮实验；去掉 defect-type 字段 \\
+        模块 3 & CSS 片段最小修复 & B3-v0$\to$v4 五版迭代，v3@200 strict 57.5\% & 发现 $r{=}16$ 容量瓶颈；v4 精修进行中 \\
+        方案 A & QLoRA 端到端 line\_fix & Plan B @200 部署；strict=0；视觉消融 & 2 轮训练 + 消融；证实不宜作主线 \\
+        评测指标 & Fix Rate（SSIM+CLIP）+ Hit Rate & \textbf{strict} + 分项 + L1/L2 双层 + Fix Rate@$K$ & 以 strict 选模；发现 L1$\neq$L2 \\
+        消融实验 & 5 个 RQ & L1 24 项 + L2 4 项 + 训练 8+ 项（表~\ref{tab:exp_l1_inventory}） & 超额完成开题 RQ 覆盖 \\
+        系统实现 & Playwright + 推理 API & \texttt{yx} 全链路 + React + NDJSON 流式 + 批评估 & 另建 \texttt{yx\_ablation} 专用于 L2 \\
+        算力 & 自行申请 GPU & AutoDL 5090 + 4090D 双机 & 自筹；C2 单批 $\sim$33.6\,h \\
+        对比基线 & Qwen API + Pixelmatch & API 端到端/全 Pipeline + 零样本/API/文本 L1 对照 & L2 A1 4.0\%；A2 续跑中 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{开题 RQ 完成度细表}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{开题五组 RQ 与期末证据链}
+    \label{tab:rq_evidence}
+    \small
+    \begin{tabular}{@{}clp{5.5cm}l@{}}
+        \toprule
+        RQ & 开题问题 & 期末主要证据 & 状态 \\
+        \midrule
+        1 & 相对 Qwen API？ & L1：QLoRA B2 41\% vs API 32\%；L2：A1 4.0\%，A2 续跑 & 部分完成 \\
+        2 & 方案 A vs B？ & L1：A strict=0；C3 Pipeline vs A 续跑 & 部分完成 \\
+        3 & 微调 vs 零样本？ & A4/A5：微调 6--15$\times$ 零样本；D1--D3 API 对照 & \textbf{已完成} \\
+        4 & 多轮 $K$ 收益？ & FR-L1 19.5\%；C2：4.5/10/17\% @K=1/5/10 & \textbf{已完成} \\
+        5 & 确定性溯源必要？ & B2 same\_parsed 0\%；B3 双图+CSS；prompt 消融 4 项 & \textbf{已完成} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{主要设计决策变更（有实验依据）}
+
+\begin{enumerate}
+    \item \textbf{选模指标}：开题倾向 CE/SSIM；实验证明 CE 与 strict 脱节（方案 A@200 CE 最优但 strict=0），故全局改用 \textbf{strict + 分项}。
+    \item \textbf{数据三代迭代}：开题单一路径；实践中淘汰 1/2/2.5 代，确立 B2/B3 任务拆分（第~\ref{sec:dataset} 节）。
+    \item \textbf{B2 去 type}：开题含 defect-type；B2-1 实验显示 type 拖累 strict，生产配置去掉该字段。
+    \item \textbf{B3 扩 rank}：开题 $r{=}8$；v1/v2 止于 47\%，v3 $r{=}16$ 重训 +10pp 至 57\%。
+    \item \textbf{L2 独立评测}：开题未强调 L1/L2 gap；C2 实测 Fix Rate 远低于 L1 外推，成为报告核心发现之一。
+    \item \textbf{评测集划分}：废弃有序前 200 条 legacy L2（偏差大），改用 \texttt{dataset-a\_test} 分层随机 200 条。
+\end{enumerate}
+
+\section{全量实验清单与产物索引}
+\label{app:experiment_inventory}
+
+表~\ref{tab:exp_l1_inventory}--\ref{tab:exp_train_inventory} 列出\textbf{全部}可核查实验。状态：\textbf{已完成} / \textbf{续跑中} / \textbf{已废弃}（早期试探，不写入正式结论）。
+
+\subsection{L1 离线消融（\texttt{yzy/scripts/}）}
+
+\begin{longtable}{@{}llllrp{3.8cm}@{}}
+    \caption{L1 离线实验清单} \label{tab:exp_l1_inventory} \\
+    \toprule
+    ID & RQ & 模块 & $n$ & strict / 主指标 & 产物 / 备注 \\
+    \midrule
+    \endfirsthead
+    \multicolumn{6}{l}{\textit{（续表~\ref{tab:exp_l1_inventory}）}} \\
+    \toprule
+    ID & RQ & 模块 & $n$ & strict / 主指标 & 产物 / 备注 \\
+    \midrule
+    \endhead
+    \bottomrule
+    \endfoot
+    A4\_zeroshot\_b2 & 3 & B2 & 200 & 7.0\% & \texttt{rq3\_zeroshot\_vs\_finetuned.json} \\
+    A4\_zeroshot\_b3 & 3 & B3 & 200 & 4.0\% & 同上 \\
+    A5\_text\_b3\_50 & 3 & B3 & 50 & 2.0\% & 纯文本消融 \\
+    A5\_text\_b3\_200 & 3 & B3 & 200 & 2.5\% & 纯文本消融 \\
+    B1b\_b2\_val & 3 & B2 & 200 & 41.0\% & QLoRA validation \\
+    B2b\_b3\_val & 3 & B3 & 200 & 57.5\% & 生产配置 \\
+    B1\_b2\_test & 3 & B2 & 200 & 60.0\% & test split \\
+    B2\_b3\_test & 3 & B3 & 200 & 60.0\% & test split \\
+    D1\_api\_vl\_b2 & 1,3 & B2 & 200 & 32.0\% & \texttt{qwen-vl-max} \\
+    D2\_api\_vl\_b3 & 1,3 & B3 & 200 & 5.5\% & \texttt{qwen-vl-max} \\
+    D3\_api\_36\_b2 & 1,3 & B2 & 200 & 31.0\% & \texttt{qwen3.6-plus} \\
+    D3\_api\_36\_b3 & 1,3 & B3 & 200 & 7.5\% & \texttt{qwen3.6-plus} \\
+    FR-L1\_index & 4 & B2+B3 & 200 & 联合 19.5\% & \texttt{joint\_strict\_vs\_independent.json} \\
+    FR-L1\_case-id & 4 & B2+B3 & 200 & 联合 10.5\% & 硬配对对照 \\
+    B3\_prompt\_type\_50 & 5 & B3 & 50 & 62.0\% & 非生产 prompt \\
+    B3\_prompt\_type\_200 & 5 & B3 & 200 & 56.0\% & 低于生产 \\
+    B3\_prompt\_candidates & 5 & B3 & 200 & 52.0\% & candidates 入 prompt 降分 \\
+    B3\_prompt\_no\_constrain & 5 & B3 & 200 & 57.5\% & 与生产一致 \\
+    A6\_vision\_b2 & 5 & B2 & 1 & 换图即变 & 单条视觉消融 \\
+    A6\_vision\_b3 & 5 & B3 & 1 & 换图不变 & 单条视觉消融 \\
+    B4\_vision\_batch & 5 & B2+B3 & 10 & same\_parsed 0\%/80\% & \texttt{vision\_ablation\_batch\_summary.json} \\
+    B4b\_b3\_images & 5 & B3 & 10 & same\_parsed 20\% & 仅双图对照 \\
+    Plan-A\_strict & 2 & A & 200 & 0\% & 端到端基线 \\
+    Plan-A\_vision\_abl & 2,5 & A & 1+ & 输出完全一致 & \texttt{vision\_ablation.py} \\
+    A9\_theory\_FR & 4 & -- & -- & 理论曲线 & \texttt{fix\_rate\_theory\_table.json} \\
+\end{longtable}
+
+\subsection{L2 系统消融（\texttt{yx\_ablation/} + Playwright）}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{L2 系统实验清单}
+    \label{tab:exp_l2_inventory}
+    \small
+    \begin{tabular}{@{}lllrlp{4cm}@{}}
+        \toprule
+        ID & RQ & 配置 & runs & Fix Rate / 进度 & 产物目录 \\
+        \midrule
+        C2 & 4 & Pipeline @K=1,5,10 & 600 & 4.5/10/17\% & \texttt{a\_test\_block20\_20260613\_220035/} \\
+        A1 & 1 & API end\_to\_end & 200 & 4.0\%（8/200） & \texttt{a\_test\_a1\_api\_end2end\_followup\_*/} \\
+        A2 & 1 & API pipeline $K{=}5$ & 200 & 续跑中 & \texttt{a\_test\_a2\_api\_pipeline\_followup\_*/} \\
+        C3 & 2 & 微调 Pipeline vs A & 400 & 续跑中 & \texttt{a\_test\_c3\_pipeline\_vs\_a\_followup\_*/} \\
+        legacy & -- & 有序前 200 条 & 部分 & \textbf{已废弃} & \texttt{n200\_20260612\_191122/} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{QLoRA 训练迭代}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{训练 run 清单（选模依据为 strict 或 CE+strict 对照）}
+    \label{tab:exp_train_inventory}
+    \small
+    \begin{tabular}{@{}llll@{}}
+        \toprule
+        Run ID & 数据 & 关键设置 & 选模结果 \\
+        \midrule
+        A-0 Plan B & 方案 A 4 万 & CE 选模 @200 & slot\_1；strict=0 \\
+        A-1 weighted & 方案 A 4 万 & strict 早停 & 未采用；strict 恒 0 \\
+        B2-1 三字段 & dataset-b2 & 含 defect-type & strict $\sim$25.5\% \\
+        B2-2 no\_type & dataset-b2 & colour 约束 & \textbf{41\% val / 60\% test} \\
+        B2-v2/v3 续训 & dataset-b2 & 过采样/加权 & 未超 B2-2 \\
+        B3-v0 & dataset-b3 9.9 万 & $r{=}8$ & 基线 $\sim$40\% \\
+        B3-v1/v2 & dataset-b3 & 短跑/加权 loss & 47\% plateau \\
+        B3-v3 & dataset-b3 & $r{=}16$ 重训 & \textbf{57.5\% @200} \\
+        B3-v4 & 从 v3@200 & 低 lr 精修 & 进行中 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{已废弃的早期试探（不得引用为正式结论）}
+
+\begin{itemize}
+    \item \texttt{rq1\_qwen\_api\_end2end.json}（A1 smoke $n{=}20$）；
+    \item \texttt{rq1\_qwen\_api\_pipeline.json}（A2 smoke $n{=}20$）；
+    \item \texttt{ablation\_study\_20260610/}（旧 yx 配置）；
+    \item \texttt{n200\_20260612\_191122/}（有序采样偏差）。
+\end{itemize}
+
+\subsection{产物根目录}
+
+所有 L1/L2 正式产物位于 \texttt{/root/autodl-tmp/yzy/outputs/ablation\_study/}；L1 打包 \texttt{ablation\_study\_20260612.tar.gz}；C2 打包 \texttt{a\_test\_c2\_block20\_final.tar.gz}。中间分析图见 \texttt{figures/}（9 张自动出图）。
+
+\section{工程交付物与文档索引}
+\label{app:engineering_deliverables}
+
+\subsection{代码仓库职责}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{三仓库分工}
+    \label{tab:repo_roles}
+    \small
+    \begin{tabular}{@{}lp{9.5cm}@{}}
+        \toprule
+        仓库 & 职责 \\
+        \midrule
+        \texttt{/root/yzy} & QLoRA 训练（\texttt{lora\_a/}、\texttt{lora\_b2\_no\_type/}、\texttt{lora\_b3\_v*}）；strict 评测回调；L1 消融脚本；\texttt{batch\_api\_eval.py}；实验文档 \\
+        \texttt{/root/yx} & 推理时运行时：Pipeline、tracer、render\_engine、模型池、FastAPI、React 前端 \\
+        \texttt{/root/yx\_ablation} & L2 批评估专用 fork；\texttt{batch\_pipeline\_eval.py}；与生产 \texttt{yx} 隔离以保证可复现 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{主要脚本与文档（节选）}
+
+\begin{table}[!htbp]
+    \centering
+    \caption{工程脚本与文档索引}
+    \label{tab:doc_index}
+    \footnotesize
+    \begin{tabular}{@{}lp{8.5cm}@{}}
+        \toprule
+        路径 & 用途 \\
+        \midrule
+        \texttt{scripts/analyze\_b2\_no\_type\_errors.py} & B2 错例分层统计 \\
+        \texttt{scripts/analyze\_b3\_errors.py} & B3 错例与字段分解 \\
+        \texttt{scripts/pipeline\_joint\_strict.py} & L1 联合 strict \\
+        \texttt{scripts/vision\_ablation*.py} & 视觉必要性批量消融 \\
+        \texttt{scripts/vlm\_api\_client.py} & DashScope API 统一客户端 \\
+        \texttt{scripts/queue\_resume\_a2\_c3.sh} & A2$\to$C3 续跑队列 \\
+        \texttt{scripts/build\_course\_report\_error\_figures.py} & 报告错例图合成 \\
+        \texttt{docs/CHANGELOG\_LORA\_B2.md} & 模块 2 六轮实验日志 \\
+        \texttt{docs/CHANGELOG\_LORA\_B3.md} & 模块 3 五版迭代日志 \\
+        \texttt{docs/LORA\_A\_RUN\_REPORT\_20260603.md} & 方案 A 完整 run 记录 \\
+        \texttt{docs/ABLATION\_EXPERIMENTS\_COMPLETE.md} & 全实验 Markdown 镜像（与附录同步） \\
+        \texttt{yx\_ablation/docs/PIPELINE.md} & L2 方法论与 C2/C3 协议 \\
+        \texttt{docs/course\_report/main.tex} & 本报告 LaTeX 源文件 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{报告插图与自动出图}
+
+\begin{itemize}
+    \item B2/B3 错例可视化：\texttt{docs/course\_report/figures/}（\texttt{build\_course\_report\_error\_figures.py}）；
+    \item CE vs strict 双曲线：\texttt{build\_ce\_strict\_curve\_figures.py}；
+    \item L1 消融汇总图 9 张：\texttt{outputs/ablation\_study/figures/}。
+\end{itemize}
+
+% ============================================================
+\section*{致谢}
+% ============================================================
+\addcontentsline{toc}{section}{致谢}
+
+感谢《多模态大模型原理与应用》课程的教学安排；实验算力由小组在 AutoDL 平台自行租赁（5090 微调、4090D 推理部署），未使用课程统一提供的算力资源。同时感谢开源模型与工具链（Qwen2.5-VL、Hugging Face 等）。本报告内容整合自小组开题报告（2026-04-09）与实验日志；开题正文见 \texttt{/root/yzy/Proposal/main.tex}。报告排版基于中山大学 SYSU 课程 LaTeX 模板裁剪，\textbf{未沿用}开题误用的 \texttt{style/ch\_xelatex.tex} 版式。
+
+\newpage
+\bibliographystyle{ieeetr}
+\bibliography{reference.bib}
+
+\end{document}

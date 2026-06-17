@@ -1,0 +1,2 @@
+# lora_a 与共享训练栈一致；安装后 + GPU 即可开训
+-r ../requirements-train.txt

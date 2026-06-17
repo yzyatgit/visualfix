@@ -1,0 +1,14 @@
+曲线
+- TensorBoard：本地/端口转发看 logging_dir。
+- Weights & Biases（wandb）：网页在线看；需先登录一次：
+    wandb login
+  或设置环境变量 WANDB_API_KEY（勿提交到 git）。
+- 项目在 config.json 里：wandb_project、可选 wandb_entity（团队/用户名）、wandb_tags、wandb_mode（online/offline/disabled）。
+
+显存
+- 若 CUDA OOM：config 已倾向 24G（max_seq_length、image_max_pixels、截断 user HTML）；仍不够可把 image_max_pixels 再降到 250880 或 max_seq_length 降到 3072；再大改需 QLoRA（bitsandbytes）。
+
+tmux 回看前面日志
+- Ctrl+b 再按 [ 进入复制/滚动模式，用 PgUp/PgDn；q 退出。
+- 或在 ~/.tmux.conf 增加：set -g history-limit 50000
+

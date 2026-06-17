@@ -1,0 +1,40 @@
+{
+  "sample_idx": 0,
+  "stages": {
+    "outline": {
+      "raw": [
+        1280,
+        2305
+      ],
+      "padded": [
+        1280,
+        2305
+      ],
+      "resized": [
+        1280,
+        2305
+      ]
+    },
+    "refer": {
+      "raw": [
+        1280,
+        2323
+      ],
+      "padded": [
+        1280,
+        2323
+      ],
+      "resized": [
+        1280,
+        2323
+      ]
+    }
+  },
+  "meta": {
+    "depth": 0,
+    "propagation": "self",
+    "n_colours": 1,
+    "colour_map": "{\"red\": \"div:nth-child(1)\"}",
+    "source": "/root/autodl-tmp/zbr/dataset-b2/validation/part_00.parquet"
+  }
+}

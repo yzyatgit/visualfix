@@ -1,0 +1,13 @@
+{
+  "run_name": "lora_a",
+  "wandb_run_id": "glwtduby",
+  "note": "Plan B best @ step 200 eval_loss=1.5025. Stopped early ~step 400+ due to eval degradation.",
+  "lora_r": 8,
+  "lora_alpha": 16,
+  "lora_dropout": 0.15,
+  "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
+  "lora_extra_target_modules": [],
+  "learning_rate": 0.00005,
+  "eval_steps": 100,
+  "early_stopping_patience": 8
+}

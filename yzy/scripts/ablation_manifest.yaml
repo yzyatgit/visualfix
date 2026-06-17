@@ -1,0 +1,328 @@
+# VisualFix ablation study manifest — consumed by ablation_runner.py
+version: 1
+out_root: /root/autodl-tmp/yzy/outputs/ablation_study
+slots_provisional:
+  b2: no_type@1500
+  b3: v3@200
+paths:
+  base_vlm: /root/autodl-tmp/yzy/ori_model
+  base_text: /root/autodl-tmp/yzy/ori_model_text
+  slot_1: /root/autodl-tmp/yzy/finetuned_models/slot_1/lora_adapter
+  slot_2: /root/autodl-tmp/yzy/finetuned_models/slot_2/lora_adapter
+  slot_3: /root/autodl-tmp/yzy/finetuned_models/slot_3/lora_adapter
+  b2_glob: /root/autodl-tmp/zbr/dataset-b2/test/**/*.parquet
+  b3_glob: /root/autodl-tmp/zbr/dataset-b3/test/**/*.parquet
+  b2_val_glob: /root/autodl-tmp/zbr/dataset-b2/validation/**/*.parquet
+  b3_val_glob: /root/autodl-tmp/zbr/dataset-b3/validation/**/*.parquet
+
+tasks:
+  - id: A0_download_text_model
+    track: A
+    rq: [RQ3]
+    gpu: false
+    resumable: true
+    cmd: bash scripts/download_qwen25_text_7b.sh {base_text}
+    outputs: [download_text_model.log]
+
+  - id: A1_api_rq1_smoke
+    track: A
+    rq: [RQ1]
+    gpu: false
+    resumable: true
+    depends_on: []
+    cmd: >-
+      python scripts/batch_api_eval.py
+      --n 20 --strategy end_to_end --provider api
+      --out {out_root}/rq1_qwen_api_end2end.json
+    outputs: [rq1_qwen_api_end2end.json]
+
+  - id: A2_api_pipeline_smoke
+    track: A
+    rq: [RQ1, RQ3]
+    gpu: false
+    resumable: true
+    cmd: >-
+      python scripts/batch_api_eval.py
+      --n 20 --strategy pipeline --provider api
+      --out {out_root}/rq1_qwen_api_pipeline.json
+    outputs: [rq1_qwen_api_pipeline.json]
+
+  - id: A5_b3_text_zeroshot_50
+    track: A
+    rq: [RQ3, RQ5]
+    gpu: true
+    resumable: true
+    depends_on: [A0_download_text_model]
+    cmd: >-
+      python scripts/b3_text_baseline_eval.py
+      --base-model {base_text} --max-samples 50
+      --out-dir {out_root}/tasks/A5_b3_text_zeroshot_50
+    outputs: [tasks/A5_b3_text_zeroshot_50/summary.json]
+
+  - id: A6_vis_b2
+    track: A
+    rq: [RQ5]
+    gpu: true
+    resumable: false
+    cmd: >-
+      python scripts/vision_ablation_b2.py
+      --adapter {slot_2} --sample-index 2 --wrong-index 500
+      --out {out_root}/vision_ablation_b2_slot2.txt
+    outputs: [vision_ablation_b2_slot2.txt]
+
+  - id: A6_vis_b3
+    track: A
+    rq: [RQ5]
+    gpu: true
+    resumable: false
+    cmd: >-
+      python scripts/vision_ablation_b3.py
+      --adapter {slot_3} --sample-index 0
+      --wrong-bug-index 500 --wrong-fine-index 1500
+      --out {out_root}/vision_ablation_b3_slot3.txt
+    outputs: [vision_ablation_b3_slot3.txt]
+
+  - id: A4_zeroshot_b2_vlm
+    track: A
+    rq: [RQ3]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b2_no_type_errors.py
+      --no-adapter --base-model {base_vlm}
+      --glob {b2_val_glob} --max-samples 200 --offset {offset}
+      --no-export-error-images
+      --out-dir {out_root}/tasks/A4_zeroshot_b2_vlm
+    outputs: [tasks/A4_zeroshot_b2_vlm/summary.json]
+
+  - id: A4_zeroshot_b3_vlm
+    track: A
+    rq: [RQ3]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --no-adapter --base-model {base_vlm}
+      --glob {b3_val_glob} --max-samples 200 --offset {offset}
+      --out-dir {out_root}/tasks/A4_zeroshot_b3_vlm
+    outputs: [tasks/A4_zeroshot_b3_vlm/summary.json]
+
+  - id: A9_theory_fix_rate
+    track: A
+    rq: [RQ4]
+    gpu: false
+    resumable: true
+    cmd: python scripts/ablation_theory_fix_rate.py --out {out_root}/fix_rate_theory_table.json
+    outputs: [fix_rate_theory_table.json]
+
+  - id: B1_b2_stratified
+    track: B
+    rq: [RQ3, RQ5]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b2_no_type_errors.py
+      --adapter {slot_2} --glob {b2_glob} --max-samples 200 --offset {offset}
+      --no-export-error-images
+      --out-dir {out_root}/tasks/B1_b2_stratified
+    outputs: [tasks/B1_b2_stratified/summary.json]
+
+  - id: B2_b3_stratified
+    track: B
+    rq: [RQ3]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --glob {b3_glob} --max-samples 200 --offset {offset}
+      --out-dir {out_root}/tasks/B2_b3_stratified
+    outputs: [tasks/B2_b3_stratified/summary.json]
+
+  - id: B5_rq3_summary
+    track: B
+    rq: [RQ3]
+    gpu: false
+    resumable: true
+    depends_on: [A4_zeroshot_b2_vlm, A4_zeroshot_b3_vlm, A5_b3_text_zeroshot_200, B1_b2_stratified, B2_b3_stratified]
+    cmd: python scripts/ablation_rq3_summary.py --out-root {out_root}
+    outputs: [rq3_zeroshot_vs_finetuned.json]
+
+  - id: B1b_b2_validation
+    track: B
+    rq: [RQ3]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b2_no_type_errors.py
+      --adapter {slot_2} --glob {b2_val_glob} --max-samples 200 --offset {offset}
+      --no-export-error-images
+      --out-dir {out_root}/tasks/B1b_b2_validation
+    outputs: [tasks/B1b_b2_validation/summary.json]
+
+  - id: B2b_b3_validation
+    track: B
+    rq: [RQ3]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --glob {b3_val_glob} --max-samples 200 --offset {offset}
+      --out-dir {out_root}/tasks/B2b_b3_validation
+    outputs: [tasks/B2b_b3_validation/summary.json]
+
+  - id: B3_prompt_with_type
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --prompt-mode with_type
+      --glob {b3_val_glob} --max-samples 50 --offset 0
+      --out-dir {out_root}/tasks/B3_prompt_with_type
+    outputs: [tasks/B3_prompt_with_type/summary.json]
+
+  - id: A5_b3_text_zeroshot_200
+    track: A
+    rq: [RQ3, RQ5]
+    gpu: true
+    resumable: true
+    depends_on: [A0_download_text_model]
+    cmd: >-
+      python scripts/b3_text_baseline_eval.py
+      --base-model {base_text} --max-samples 200
+      --out-dir {out_root}/tasks/A5_b3_text_zeroshot_200
+    outputs: [tasks/A5_b3_text_zeroshot_200/summary.json]
+
+  - id: B3_prompt_with_type_200
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --prompt-mode with_type
+      --glob {b3_val_glob} --max-samples 200 --offset 0
+      --out-dir {out_root}/tasks/B3_prompt_with_type_200
+    outputs: [tasks/B3_prompt_with_type_200/summary.json]
+
+  - id: B3_A3_prompt_candidates
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --prompt-mode with_candidates
+      --glob {b3_val_glob} --max-samples 200 --offset 0
+      --out-dir {out_root}/tasks/B3_A3_prompt_candidates
+    outputs: [tasks/B3_A3_prompt_candidates/summary.json]
+
+  - id: B3_A4_no_constrain_property
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/analyze_b3_errors.py
+      --adapter {slot_3} --no-constrain-property
+      --glob {b3_val_glob} --max-samples 200 --offset 0
+      --out-dir {out_root}/tasks/B3_A4_no_constrain_property
+    outputs: [tasks/B3_A4_no_constrain_property/summary.json]
+
+  - id: B4_vision_batch
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/vision_ablation_batch.py
+      --adapter-b2 {slot_2} --adapter-b3 {slot_3}
+      --glob-b2 {b2_val_glob} --glob-b3 {b3_val_glob}
+      --out {out_root}/vision_ablation_batch_summary.json
+    outputs: [vision_ablation_batch_summary.json]
+
+  - id: B4b_vision_b3_images_only
+    track: B
+    rq: [RQ5]
+    gpu: true
+    resumable: true
+    cmd: >-
+      python scripts/vision_ablation_batch.py
+      --module b3 --b3-prompt-mode images_only
+      --adapter-b3 {slot_3}
+      --glob-b3 {b3_val_glob}
+      --out {out_root}/vision_ablation_b3_images_only_summary.json
+    outputs: [vision_ablation_b3_images_only_summary.json]
+
+  - id: FR_L1_joint_strict
+    track: B
+    rq: [RQ4]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/pipeline_joint_strict.py
+      --b2-adapter {slot_2} --b3-adapter {slot_3}
+      --glob-b2 {b2_val_glob} --glob-b3 {b3_val_glob}
+      --pair-mode index --max-samples 200 --offset {offset}
+      --p-b2 0.45 --p-b3 0.57
+      --out {out_root}/joint_strict_vs_independent.json
+    outputs: [joint_strict_vs_independent.json]
+
+  - id: FR_L1_joint_strict_case_id
+    track: B
+    rq: [RQ4]
+    gpu: true
+    resumable: true
+    progress_key: offset
+    cmd: >-
+      python scripts/pipeline_joint_strict.py
+      --b2-adapter {slot_2} --b3-adapter {slot_3}
+      --glob-b2 {b2_val_glob} --glob-b3 {b3_val_glob}
+      --pair-mode case_id --max-samples 200 --offset {offset}
+      --p-b2 0.45 --p-b3 0.57
+      --out {out_root}/joint_strict_case_id.json
+    outputs: [joint_strict_case_id.json]
+
+  - id: C2_fr_l2_fixrate
+    track: C
+    rq: [RQ4]
+    gpu: true
+    resumable: true
+    depends_on: [slot_final_frozen]
+    slot_version_sensitive: true
+    cmd: >-
+      cd /root/yx_ablation && /root/miniconda3/envs/yzy_lora/bin/python scripts/batch_pipeline_eval.py
+      --cases /root/yx/cases/pipeline_eval.jsonl
+      --k 1,5,10 --n 200
+      --out-dir {out_root}
+    outputs: [fix_rate_vs_k.json, fix_rate_theory_vs_actual.json]
+
+  - id: C3_rq2_pipeline_vs_a
+    track: C
+    rq: [RQ2]
+    gpu: true
+    resumable: true
+    depends_on: [slot_final_frozen]
+    cmd: >-
+      cd /root/yx_ablation && /root/miniconda3/envs/yzy_lora/bin/python scripts/batch_pipeline_eval.py
+      --cases /root/yx/cases/pipeline_eval.jsonl
+      --compare-scheme-a --k 5 --n 200
+      --out-dir {out_root}
+    outputs: [rq2_pipeline_vs_scheme_a.json]
+
+  - id: C4_rq1_final
+    track: C
+    rq: [RQ1]
+    gpu: false
+    resumable: true
+    depends_on: [slot_final_frozen, C2_fr_l2_fixrate]
+    cmd: python scripts/ablation_rq1_final.py --out-root {out_root}
+    outputs: [rq1_pipeline_vs_api_final.json]

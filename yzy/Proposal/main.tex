@@ -1,0 +1,543 @@
+\documentclass[a4paper]{article}
+
+\input{style/ch_xelatex.tex} % 使用报告模板的样式文件
+
+\lstset{frame=, basicstyle={\footnotesize\ttfamily}}
+\graphicspath{{images/}} % 你也可以改成 figures/
+\usepackage{ctex}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{tocloft}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{amssymb}
+\usepackage{svg}
+\usepackage[htt]{hyphenat}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    keywordstyle=\color{blue},
+    commentstyle=\color{green!60!black},
+    stringstyle=\color{orange}
+}
+
+\begin{document}
+
+%-----------------------------------------COVER PAGE----------------------------------------
+\begin{titlepage}
+    \centering
+    \vspace*{1cm}
+    {\Huge\bfseries 中山大学 \par}
+    \vspace{1cm}
+    {\LARGE\bfseries 计算机学院 \par}
+    \vspace{2.5cm}
+    {\Huge\bfseries 多模态大模型大作业 \par}
+    \vspace{1.2cm}
+    {\LARGE\bfseries VisualFix——基于微调VLM的前端视觉缺陷诊断与修复系统\par 开题报告 \par}
+    
+    \vfill
+    \vspace{3cm}
+    \centering
+    
+    \begin{tabular}{ll}
+        \textbf{院系：} & 计算机学院 \\
+        \textbf{班级：} & 计算机科学与技术8班 \\
+        \textbf{日期：} & 2026年4月9日 \\
+        \textbf{成员：} & 杨正宇 \hspace{1.1em} 余 \hspace{0.5em} 鑫 \hspace{1.1em} 张博然 \\
+        \textbf{学号：} & 23336285 \hspace{0.2em} 23336293 \hspace{0.2em} 23336300
+    \end{tabular}
+    
+\end{titlepage}
+\tableofcontents
+\newpage
+
+%=============================================================================
+% 第1节：项目简介与应用背景
+% 注意：本节末尾已更新为承认GALA/GUIRepair等工作的存在，
+% 避免与第2节related work产生"说没人做过但又讨论了别人做的"的矛盾。
+%=============================================================================
+
+\section{项目简介与应用背景}
+
+\subsection{项目简介}
+
+本项目提出 \textbf{VisualFix}，一个基于多模态大模型的细粒度前端视觉Debug Agent。系统以网页截图与对应源代码为输入，模拟真实开发者的debug思维过程，自动完成视觉缺陷的定位、代码溯源与最小化修复。
+
+% 下面这段将现有工作分为三类（而非旧版的"两个极端"），主动承认多模态APR方向的存在
+现有的前端视觉质量保障方案大致可分为三类：传统像素级对比工具能发现"哪里变了"，但不理解"为什么错了"；VLM端到端代码生成方案试图直接从截图重写代码，但缺乏对错误的精确诊断能力；近期涌现的多模态程序修复工作（如GALA、GUIRepair）开始将视觉信息引入bug定位与修复流程，但其定位粒度通常停留在文件或函数级别。VisualFix的核心思想是在此基础上\textbf{将定位粒度推进到CSS属性级别}，并通过确定性的溯源方法（而非模型推理）建立从视觉异常区域到具体代码行的精确映射，构建一个每一步都可解释、可评测的多模态推理链。
+
+其中，\textbf{从视觉空间到代码空间的跨模态映射}是本项目的核心技术挑战：系统需要同时理解截图中的视觉语义与DOM/CSS结构中的代码逻辑，这是纯文本分析或纯视觉检测均无法独立完成的、天然的多模态问题。
+
+\subsection{应用背景}
+
+\subsubsection{前端视觉缺陷：普遍而隐蔽的质量问题}
+
+在现代Web开发中，视觉缺陷（visual bug）是最常见的质量问题之一。与功能性bug不同，视觉缺陷通常不会触发运行时错误或导致测试用例失败——页面逻辑完全正确，但呈现给用户的视觉效果与预期不符。典型的视觉缺陷包括：元素布局错位、响应式适配失败、样式属性异常（颜色、字号、间距偏差）、组件遮挡或内容溢出等。
+
+此类问题在实际开发中极为普遍。一方面，CSS的级联与继承机制使得局部修改可能引发全局的、难以预测的视觉回归；另一方面，跨浏览器和跨设备的渲染差异进一步放大了视觉一致性的维护难度。实践中，前端开发者通常需要花费大量时间在"肉眼检查渲染效果$\to$定位问题代码$\to$调试修复$\to$重新检查"的循环中，这一过程高度依赖人工经验，自动化程度极低。
+
+\subsubsection{现有方案的局限}
+
+当前针对前端视觉质量保障的自动化手段主要有两类，但均存在显著的能力瓶颈：
+
+\paragraph{像素级视觉回归测试。}
+以 Pixelmatch、Percy、Playwright Visual Comparison 等为代表的工具，通过逐像素对比基准截图与当前截图来发现变化。此类方法不具备任何语义理解能力：无法区分有意的设计更新与无意的视觉回归，无法判断差异对应何种类型的错误，更无法给出修复建议。此外，像素级对比对反锯齿、字体渲染、动态内容等因素高度敏感，在实践中常产生大量误报。
+
+\paragraph{VLM端到端代码生成。}
+以 Design2Code~\cite{si2024design2code}、UI2CODEN~\cite{ui2coden2025} 等为代表的近期工作，利用视觉语言模型直接从截图生成或重写完整的前端代码。此类方法展现了VLM强大的视觉理解能力，但其"端到端重写"的范式在debug场景中存在根本性的局限：生成的代码与原有代码库风格不一致，难以集成；无法指出具体的错误位置和类型，缺乏可解释性；修改范围远超必要，违反最小化修复原则。
+
+\subsubsection{多模态大模型带来的新机遇}
+
+近年来，以 GPT-4o、Qwen2.5-VL、Gemini 等为代表的视觉语言模型在图像理解、视觉定位（grounding）和代码生成等方面取得了显著进展。在GUI理解领域，R-VLM~\cite{park2025rvlm}、ScreenAgent~\cite{screenagent2024} 等工作已证明VLM能够在屏幕截图中精确识别和定位UI元素。在视觉缺陷检测领域，已有工作初步验证了VLM自动发现渲染异常的可行性~\cite{macklon2025}。
+
+% 关键修正：不再说"尚未被探索"，而是承认GALA/GUIRepair的存在并指出粒度差异
+与此同时，多模态自动程序修复（Multimodal APR）领域也取得了快速进展。GALA~\cite{liu2026gala}通过构建UI图与代码图的结构化对齐实现跨模态bug定位，GUIRepair则设计了Image2Code与Code2Image模块形成视觉修复闭环。然而，这些工作主要面向\textbf{仓库级}的软件问题（跨文件定位、函数级修复），其定位粒度和修复精度在\textbf{单页面CSS视觉缺陷}这一垂直场景下仍有较大提升空间——例如，判断一个元素偏移的根因是自身的\texttt{margin}属性还是父容器的\texttt{flex}布局，需要CSS属性级别的细粒度推理，这超出了现有工作的定位粒度。本项目正是聚焦这一更窄但更深的垂直场景展开工作。
+
+%=============================================================================
+% 以下注释块保留了每篇related work的完整独立版本，作为最终报告（10-15页）的备份素材。
+% 开题报告中使用的是下方第2节的整合精简版。
+% 如需查看某篇论文的详细分析，可取消对应小节的注释。
+%=============================================================================
+
+% === 独立版本备份开始 ===
+% （此处省略已有的注释内容，保持原样即可）
+% === 独立版本备份结束 ===
+
+%=============================================================================
+% 第2节：相关工作调研（整合版）
+% 按主题聚类为4个技术方向 + 1个差异化定位总结，覆盖9篇核心论文。
+% 评分要求：至少5篇代表性论文/项目。
+%=============================================================================
+
+\section{相关工作调研}
+
+VisualFix所处的研究领域位于三条技术脉络的交汇处：视觉驱动的UI代码生成与优化、UI视觉缺陷的自动检测、以及多模态程序修复中的跨模态对齐。此外，GUI视觉定位作为底层使能技术贯穿其中。本节按上述脉络梳理代表性工作，并在小节末尾阐明VisualFix相对于这些工作的差异化定位。
+
+\subsection{视觉驱动的UI代码生成与优化}
+
+% 覆盖论文：Design2Code, UI2CODEN, ReLook, VinciCoder
+这一方向的核心目标是让多模态大模型"看懂"UI设计并产出相应代码。\textbf{Design2Code}~\cite{si2024design2code}是该领域首个真实世界评测基准，通过人工筛选484个C4网页，配合CLIP相似度、基于元素边界框的布局匹配等多维度指标，系统揭示了即便是GPT-4V、Gemini等顶尖模型在复杂布局还原上仍存在显著瓶颈。\textbf{UI2CODEN}~\cite{ui2coden2025}进一步将任务从单轮生成拓展为迭代交互式流程，定义UI-to-Code、UI Polishing与UI Editing三个能力模块，并采用"预训练$\to$监督微调$\to$视觉相似度奖励强化学习"的三阶段训练策略。
+
+更近期的工作开始将视觉反馈引入训练循环。\textbf{ReLook}~\cite{relook2025}以Qwen2.5-VL作为视觉奖励模型，在训练阶段构建"生成$\to$渲染$\to$诊断$\to$优化"的强化学习闭环。\textbf{VinciCoder}~\cite{vincicoder2025}则首次将强化学习的奖励信号从文本域彻底转向视觉域，提出粗细粒度视觉相似度奖励，并在SFT阶段引入"视觉代码优化"任务——给定目标图像和有缺陷代码，让模型修正代码使渲染结果与目标对齐。
+
+\paragraph{共同特征与局限。} 上述工作将UI理解与代码生成视为\textbf{全局端到端}任务：输入是完整的截图或设计稿，输出是完整的代码或修改后的代码。它们优化的是模型的通用生成能力，产出对应设计稿的正确代码，但不回答"给定一段已有缺陷的代码，具体哪个元素的哪个属性出了问题"。此外，ReLook的视觉反馈闭环仅存在于训练阶段，推理时为追求效率移除了外部MLLM，退化为无视觉验证的自编辑。
+
+\subsection{UI视觉缺陷的自动检测}
+
+% 覆盖论文：Macklon et al. (canvas bug detection), Minuku
+这一方向直接针对"发现视觉异常"这一子问题。\textbf{Macklon等人}~\cite{macklon2025}探索VLM在HTML5 \texttt{<canvas>}应用中检测视觉bug的能力——由于canvas以位图形式渲染、无DOM结构，传统基于节点的测试工具完全失效，该工作通过向VLM提供应用上下文（README、bug类型说明）来驱动语义级异常检测，在部分应用上达到100\%准确率，但跨应用表现差异较大。\textbf{Minuku}~\cite{minuku2025}面向移动应用，提出"显示问题本质上违反人类对UI外观的常识预期"这一洞察，通过VLM微调使模型学习"什么是预期的显示"，在大型电商平台的实际部署中发现了40个此前未知的UI缺陷。
+
+\paragraph{共同特征与局限。} 这些工作验证了VLM可以仅凭截图（配合辅助上下文）识别UI异常，为VisualFix的检测模块提供了可行性依据。然而它们止步于"是否存在问题"的判断与描述，不涉及异常区域的精确定位、缺陷类型的细粒度分类，更不涉及将视觉异常映射回具体的代码位置或生成修复补丁。
+
+\subsection{多模态程序修复与跨模态对齐}
+
+% 覆盖论文：GALA, AI Scientist-v2
+% 本小节是VisualFix最直接的技术对标，需特别审慎
+这一方向是VisualFix最直接的技术对标。\textbf{GALA}~\cite{liu2026gala}针对多模态自动程序修复（APR）中跨模态定位的核心难题，指出将图像转为纯文本描述会丢失UI元素间的空间与层级关系，并提出用\textbf{显式图结构}替代隐式文本描述：先从截图构建Image UI Graph（节点=UI元素，边=空间关系），再与代码仓库的文件结构和函数调用图进行四阶段对齐，最终在SWE-bench Multimodal基准上取得当前最优性能。该工作是目前与VisualFix技术目标最接近的工作——两者都致力于建立从视觉症状到代码位置的精确映射。
+
+另一类相关工作关注\textbf{视觉反馈在代码修正循环中的作用}。\textbf{The AI Scientist-v2}~\cite{aiscientistv2}设计了双阶段VLM图像审查机制，在实验执行和论文写作中分别对生成图像进行规范性检查。然而其论文附录详细记录了该机制未能拦截的真实错误（如caption将validation loss误标注为accuracy、重复图片因坐标轴缩放差异逃过检测），作者明确指出根本原因是VLM反馈以\textbf{开环}方式单次传递给LLM，修改后不再触发二次视觉验证——这一结构性断裂与ReLook推理阶段去除VLM的设计如出一辙，揭示了"审查但不验证"这一共性问题。
+
+\paragraph{共同特征与局限。} GALA验证了结构化跨模态对齐相比文本化描述的优越性，但其定位粒度停留在文件级和函数级，服务于仓库规模的软件问题修复。AI Scientist-v2从反面揭示了开环反馈的系统性缺陷。VisualFix在吸收两者经验的同时，面向更细粒度的场景——单页面CSS视觉缺陷——探索两条互补的技术路线：其一，用确定性工程方法（DOM运行时坐标+颜色编码层级遍历）替代基于模型推理的图对齐，规避溯源环节的模型幻觉；其二，在推理阶段保持完整的视觉闭环，每轮代码修改后重新渲染并触发VLM二次验证。VisualFix的"检测$\to$定位$\to$修复$\to$验证"闭环设计在方法论上也呼应了Reflexion、Self-Refine等LLM自纠错框架的核心思想——让Agent能够观察自身输出并据此迭代修正。
+
+\subsection{GUI视觉定位：使能技术}
+
+% 覆盖论文：SeeClick, R-VLM
+% 这一方向为VisualFix的"异常区域定位"环节提供技术基础
+VisualFix pipeline中的"异常区域定位"环节依赖VLM的视觉grounding能力。\textbf{SeeClick}~\cite{cheng2024seeclick}将GUI Grounding确立为视觉GUI智能体的核心瓶颈能力，从Common Crawl爬取30万网页自动构造约100万条"指令$\to$坐标"训练对，采用归一化$[0,1]$小数直接作为文本输出的方式，并构建了覆盖五类平台的ScreenSpot基准。\textbf{R-VLM}~\cite{park2025rvlm}进一步提出\textbf{两阶段zoom-in定位策略}——先粗定位再在局部区域精细化——配合IoU-aware损失函数，在ScreenSpot上相比SeeClick基线平均提升12.9\%。
+
+\paragraph{对本项目的启示。} SeeClick的程序化数据构造方法可直接迁移到VisualFix：通过程序化CSS错误注入配合代码层标注低成本构建训练数据。R-VLM的zoom-in思路则启发VisualFix设计分层定位机制——在VisualFix中，zoom的目标不由模型自选，而是由DOM树的层级结构决定：先定位到顶层容器，再逐层深入到子元素，直至叶子节点。这种基于DOM结构的确定性zoom替代了R-VLM中模型自选裁剪区域的方式，与VisualFix整体"确定性方法桥接视觉与代码"的技术路线保持一致。
+
+\subsection{VisualFix的差异化定位}
+
+% 用一张表格总结全部related work与VisualFix的对比
+综合上述工作，VisualFix在研究生态中的位置可以概括为下表。传统视觉回归测试（Pixelmatch、Percy等）能发现变化但无语义理解；端到端UI-to-Code类工作追求全局代码质量但不做细粒度诊断；纯视觉检测工作止步于判断是否有bug；多模态APR类工作（以GALA为代表）提供了结构化跨模态对齐的范式但定位粒度停留在函数级。
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+方法类别 & 视觉理解 & 定位粒度 & 最小化修复 & 推理时闭环 \\
+\midrule
+像素级回归测试 & $\times$ & 像素区域 & $\times$ & $\times$ \\
+端到端UI生成 & $\checkmark$ & 全局重写 & $\times$ & 部分 \\
+纯视觉检测 & $\checkmark$ & 仅检测 & $\times$ & $\times$ \\
+多模态APR (GALA) & $\checkmark$ & 文件/函数 & 部分 & $\times$ \\
+\textbf{VisualFix} & $\checkmark$ & \textbf{CSS属性} & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+VisualFix通过四个层面与现有工作形成差异：\textbf{（1）定位粒度}深入到DOM元素及CSS属性级别，可区分诸如"元素偏移的根因在自身\texttt{margin}还是父容器\texttt{flex}布局"这类精细推理；\textbf{（2）溯源方法}采用确定性的DOM层级颜色编码遍历，替代基于模型推理的图对齐或文本匹配，规避跨模态映射环节的幻觉；\textbf{（3）数据与模型适配}通过程序化CSS错误注入构建大规模标注完备的合成数据集，并对开源VLM进行LoRA微调，相较于GALA等工作依赖闭源大模型零样本能力的路线形成互补；\textbf{（4）推理时闭环}针对AI Scientist-v2和ReLook暴露出的开环断裂问题，在完整的"渲染$\to$诊断$\to$修复$\to$再渲染$\to$验证"循环中持续使用VLM反馈。
+
+%=============================================================================
+% 第3节：系统设计方案
+% 评分要求：架构图、模型选择、评测指标
+% 注意：架构图需要将architecture_a.pdf和architecture_b.pdf放入images/目录
+%=============================================================================
+
+\section{系统设计方案}
+\label{sec:design}
+
+\subsection{架构总览}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.75\textwidth]{architecture_a}
+    \caption{VisualFix 方案A架构图（端到端方案）。VLM直接从截图和代码输出修复补丁，结构最简洁。}
+    \label{fig:architecture_a}
+\end{figure}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.75\textwidth]{architecture_b}
+    \caption{VisualFix 方案B架构图（Pipeline方案）。青色模块融合VLM视觉判断与确定性颜色编码查表，紫色模块由微调VLM驱动。右侧反馈回路实现推理时闭环验证。}
+    \label{fig:architecture_b}
+\end{figure}
+
+% 两套方案并行：A方案（端到端）和B方案（pipeline），共享渲染引擎和闭环验证
+本项目设计两套方案进行对比研究。\textbf{方案A（端到端方案）}将定位与修复合并为单步VLM推理，结构最简洁；\textbf{方案B（Pipeline方案）}将定位与修复显式分解为两个阶段，通过确定性溯源方法连接视觉空间与代码空间。两套方案共享渲染引擎与闭环验证模块，差异仅在中间环节，从而实现严格可控的对比实验。
+
+\paragraph{方案A（端到端，共3个模块）：}
+渲染引擎 $\to$ 端到端修复（VLM） $\to$ 视觉验证（VLM，闭环）。
+
+\paragraph{方案B（Pipeline，共4个模块）：}
+渲染引擎 $\to$ 分层定位（VLM + 颜色编码） $\to$ 最小化修复（VLM） $\to$ 视觉验证（VLM，闭环）。两套方案的架构分别如图\ref{fig:architecture_a}与图\ref{fig:architecture_b}所示。
+
+\subsection{共享模块}
+
+\paragraph{模块1：渲染引擎。}
+基于Playwright在固定viewport尺寸（$1280\times 720$）下渲染用户代码，输出当前页面截图，同时通过浏览器运行时API提取所有DOM元素的bounding box坐标，建立\textit{DOM元素到像素坐标}的映射表。截图前注入CSS规则冻结所有动画与过渡效果，确保渲染结果的确定性。
+
+\paragraph{视觉验证模块（两套方案的末端模块）。}
+系统将修复补丁应用于代码，重新调用渲染引擎得到修复后截图，再交由VLM对比修复前后截图与参考截图，判断缺陷是否已消除。若已修复，系统向用户返回最终结果；若未修复，代码回滚至修改前状态，回到定位/修复环节开启下一轮迭代，最多$K$轮（初步设定$K=5$）。代码回滚机制确保错误的修复不会在迭代中累积。
+
+\subsection{方案A：端到端修复}
+
+将定位与修复合并为单步VLM推理：微调VLM接收错误截图、参考截图与错误代码，直接输出最小化CSS补丁。该方案结构最简洁，模型承担全部推理负担——既要理解视觉差异，又要从代码中判断根因并生成修复方案。
+
+方案A的主要价值在于作为对照基线：若其效果已足够好，则说明经过领域微调的VLM无需复杂pipeline即可胜任CSS视觉修复任务，这本身即为有价值的实验发现。
+
+\subsection{方案B：Pipeline方案}
+
+方案B将中间过程显式分解为\textbf{分层定位}与\textbf{最小化修复}两个阶段，是本项目的核心方案。
+
+\paragraph{模块2：分层定位。}
+本模块是VisualFix的核心创新之一，融合VLM的视觉判断能力与确定性工程方法。其流程为\textbf{颜色编码DOM层级遍历}：
+
+第一轮，系统为页面顶层容器分别注入唯一颜色的outline并重新渲染，将带框截图与参考截图一同送入微调VLM。VLM对比两张截图，指出哪个颜色对应的区域存在视觉异常（或判断"当前层级"本身存在问题），同时给出问题类型的初步分类（布局错位、样式异常、尺寸失调或层叠错误）。通过颜色查表即可确定性地得到对应的DOM元素。若VLM指向某个子区域且该元素存在子元素，则进入第二轮，对其子元素施加新一轮颜色编码继续深入；若VLM判断"当前层级"，则直接对该元素进入模块3。如此递归直至定位到目标元素。
+
+整个过程的复杂度为$O(\log N)$（$N$为DOM元素总数），既避免了全量加框带来的视觉混乱，也将跨模态映射的准确性从模型推理转移至确定性查表——VLM仅负责其擅长的视觉比对（"哪个颜色区域和参考图不一样"），不需要理解DOM结构或推测代码位置。最终输出：目标DOM元素路径、对应的CSS代码片段及问题类型。
+
+\paragraph{模块3：最小化修复。}
+VLM接收错误截图、参考截图、模块2定位到的CSS代码片段与问题类型，判断具体是哪个CSS属性存在问题，并生成\textbf{最小化代码补丁}——仅修改必要的代码行，保持其余代码原状不变。
+
+\subsection{关键设计决策}
+
+\paragraph{单模型多角色。}
+方案B中的模块2、3及视觉验证模块共用同一个微调后的Qwen2.5-VL-7B，通过不同prompt前缀（\texttt{[DIAGNOSE]}、\texttt{[REPAIR]}、\texttt{[VERIFY]}）切换任务。该设计显著降低系统复杂度与显存占用，使整个系统可在单张24GB GPU上运行。
+
+\paragraph{确定性溯源替代模型推理。}
+模块2中VLM不直接"猜测"视觉区域对应的代码位置，而是通过颜色编码建立严格的一一映射。这是本项目区别于GALA~\cite{liu2026gala}等工作的核心技术路线——将跨模态映射中最易产生幻觉的环节交由确定性方法处理，模型仅做视觉比对。
+
+\paragraph{分层遍历替代全量加框。}
+真实网页可能包含数百个DOM元素，全部加框会导致嵌套遮挡和颜色混乱。借助DOM树的层级结构做视觉二分查找，每层只需VLM指认一次。该思路受R-VLM~\cite{park2025rvlm}的两阶段zoom-in策略启发，但将zoom的决策权从模型移交给DOM结构。
+
+\paragraph{推理时闭环与代码回滚。}
+视觉验证模块与定位/修复模块之间的反馈回路使系统具备自我纠错能力，针对AI Scientist-v2~\cite{aiscientistv2}与ReLook~\cite{relook2025}等工作的"开环断裂"问题。代码回滚机制进一步确保：若某轮修复使页面变得更差，系统自动恢复到修改前状态，避免错误累积。
+
+\paragraph{聚焦CSS属性修改。}
+本项目的修复范围限定为CSS属性值的修改，不涉及HTML结构变更（如DOM节点的增删）。这一scope限定确保了分层定位和最小化修复的设计前提：目标元素始终存在于DOM中，可以被颜色编码标记和定位。HTML结构变更需要不同的修复策略（代码生成而非属性修改），可作为未来扩展方向。
+
+\subsection{模型选择与微调}
+
+\textbf{基础模型：}Qwen2.5-VL-7B。选择理由：（1）在GUI理解类benchmark上的表现优于同规模开源模型；（2）支持动态分辨率输入，适合处理不同尺寸的网页截图；（3）7B参数规模在24GB单卡上可以完成LoRA微调与推理部署。
+
+\textbf{微调方法：}LoRA（Low-Rank Adaptation），仅训练注入到注意力层的低秩分解矩阵，大幅减少可训练参数量与显存需求。
+
+\textbf{微调任务：}方案A和方案B分别微调，共涉及三类训练数据，统一采用指令微调格式：
+\begin{itemize}
+    \item \textbf{分层定位}（服务于方案B模块2）：给定带颜色框的错误截图与参考截图，输出异常区域对应的颜色标识与问题类型；
+    \item \textbf{CSS修复}（服务于方案B模块3）：给定错误截图、参考截图与定位到的CSS代码片段，输出最小化属性修改方案；
+    \item \textbf{端到端修复}（服务于方案A）：给定错误截图、参考截图与完整错误代码，直接输出最小化CSS补丁。
+\end{itemize}
+
+\subsection{评测指标框架}
+
+% 此处仅给出框架级条目，具体实验设计见第5节
+系统的评测分为\textbf{逐模块独立评测}（仅方案B适用）与\textbf{端到端评测}（两套方案均适用）两个层面：
+
+\begin{itemize}
+    \item 分层定位（方案B模块2）：问题类型分类Accuracy、DOM节点定位的命中率（Hit Rate）；
+    \item 最小化修复（方案B模块3）：修复后截图与参考截图的SSIM、CLIP相似度，以及代码diff的精简度；
+    \item 端到端指标（方案A与B共享）：完整pipeline的修复成功率（Fix Rate）与平均迭代轮数。
+\end{itemize}
+
+具体的评测方案、基线对比与消融实验设计详见第\ref{sec:experiment}节。
+
+%=============================================================================
+% 第4节：数据来源
+%=============================================================================
+
+\section{数据来源}
+\label{sec:data}
+
+\subsection{数据需求与核心思路}
+
+VisualFix的训练与评测需要一种特殊形式的数据：包含已知缺陷的HTML/CSS代码、对应的正确代码、两者的渲染截图，以及视觉异常区域与代码位置的精确标注。这类数据在真实世界中极难大规模收集——开源项目的CSS bug报告通常缺乏完整的"缺陷/修复"配对截图，而人工标注"哪个像素区域对应哪行CSS"在数万样本规模上的成本是不可接受的。
+
+本项目的核心数据构建思路是：\textbf{以现有的正确HTML/CSS代码为基座，通过程序化方式注入可控的视觉缺陷}。由于缺陷由程序主动注入，注入过程本身就产生了完整的标注——错误类型、异常CSS属性、对应代码行、正确值——无需任何人工介入。
+
+\subsection{正确代码的来源}
+
+作为缺陷注入基座的正确代码来自三个互补的公开资源：
+
+\textbf{WebSight}提供约200万条合成生成的HTML/CSS页面（Tailwind CSS风格），规模大、风格一致，适合构建大规模训练集。\textbf{Design2Code基准}~\cite{si2024design2code}的484条真实网页来自C4数据集的人工筛选，复杂度和真实性显著高于WebSight，适合构建具有挑战性的测试集。此外，我们计划从\textbf{GitHub开源前端模板库}（如Bootstrap示例、Tailwind UI组件等）额外收集数百至数千条页面以提升数据多样性。三类来源的组合兼顾了规模、真实性与多样性。
+
+\subsection{程序化CSS缺陷注入}
+
+% 四类缺陷均为CSS属性层面的修改，不涉及HTML结构变更
+缺陷注入的核心思路是对正确代码的CSS规则施加受控变异，使渲染结果偏离预期但仍可正常渲染（即非语法错误、不导致页面崩溃的视觉缺陷）。根据前端开发中常见的视觉bug，我们定义\textbf{四类缺陷}并为每类设计对应的注入算子：
+
+\begin{itemize}
+    \item \textbf{布局错位}：对\texttt{margin}、\texttt{padding}等数值属性乘以随机系数，或改变\texttt{flex-direction}、\texttt{justify-content}等枚举值；
+    \item \textbf{样式异常}：替换\texttt{color}、\texttt{background}为视觉冲突的值（如白底白字），或错误修改\texttt{font-size}、\texttt{font-weight}等；
+    \item \textbf{尺寸失调}：将\texttt{width}、\texttt{height}设为明显不合理的值，或错误使用\texttt{overflow: hidden}导致内容被裁剪；
+    \item \textbf{层叠错误}：修改\texttt{z-index}造成元素遮挡，或删除\texttt{position: relative}导致定位基准偏移。
+\end{itemize}
+
+本项目的修复范围限定为CSS属性值的修改，不涉及HTML结构变更（如DOM节点的增删）。DOM节点的增删需要代码生成而非属性修改，修复策略与本项目的分层定位设计前提不兼容（目标元素必须存在于DOM中才能被颜色编码标记），可作为未来扩展方向。
+
+每次注入在单个样本上只施加一种缺陷，以保证错误类型的纯净性和定位的明确性。不同类型的缺陷在训练集中按均匀比例分布，避免模型对某类错误过拟合。注入过程天然产生每条数据的完整标注：错误类型、被修改的CSS规则的选择器与属性名、目标元素的完整DOM路径（用于生成分层定位的逐层训练样本）、以及修复所需的原值——这套标注恰好覆盖了方案A与方案B各模块训练与评测所需的全部信息。
+
+\subsection{数据预处理与确定性控制}
+
+% 对应第1节提到的scope限制：不处理动效缺陷
+由于本项目不处理动效缺陷，数据构造时需要消除非确定性因素以保证渲染可复现：截图前注入CSS规则冻结所有\texttt{animation}与\texttt{transition}；轮播图类组件固定到第一帧；时间戳、日期等动态内容mock为固定值；所有样本在统一viewport尺寸（初步选定$1280\times 720$）下渲染。
+
+\subsection{真实世界测试集补充}
+
+为验证系统在真实场景下的泛化能力，我们计划从\textbf{SWE-bench Multimodal}中筛选与CSS视觉缺陷相关的子集作为补充测试集。该基准包含619个带有GUI截图的真实GitHub issue，涉及17个JavaScript前端仓库，其中相当比例属于单页面CSS缺陷修复场景。这一真实数据的补充评测将验证在合成数据上训练的模型能否迁移到真实bug案例中。
+
+\subsection{数据规模与划分}
+
+预估数据规模如下：（1）\textbf{训练集}基于WebSight与GitHub模板构造10000至20000条样本，足以完成LoRA微调；（2）\textbf{合成测试集}从同类基座但不同样本构造约2000条，保持同分布评测；（3）\textbf{Design2Code衍生测试集}基于Design2Code的484条真实网页注入缺陷，作为更具挑战性的同源评测；（4）\textbf{真实世界测试集}来自SWE-bench Multimodal筛选的CSS相关案例（数十至上百条），作为泛化能力验证。训练集与各测试集的基座网页完全不重叠，确保评测结果反映模型的泛化能力而非记忆能力。
+
+%=============================================================================
+% 第5节：验证实验设计
+% 以研究问题(RQ)驱动实验配置，每个RQ对应一个核心设计决策
+%=============================================================================
+
+\section{验证实验设计}
+\label{sec:experiment}
+
+本节围绕若干关键研究问题（RQ），设计逐步骤与端到端相结合的评测方案，通过系统性的基线对比与消融实验，量化VisualFix各项设计决策的贡献。
+
+\subsection{评测指标}
+
+\paragraph{逐模块指标（仅方案B适用）。}
+为了精确诊断pipeline中每一步的能力，我们为方案B的各模块定义独立指标：
+
+\begin{itemize}
+    \item \textbf{分层定位（模块2）}：DOM节点定位命中率（Hit Rate）——定位结果是否命中真实异常元素；问题类型分类采用四类Accuracy。
+    \item \textbf{最小化修复（模块3）}：修复后截图与参考截图的结构相似度SSIM、语义相似度CLIP Score，以及代码diff的"最小性"指标——修改的代码行数与总代码行数的比值（越低越好，反映"仅改必要部分"）。
+\end{itemize}
+
+\paragraph{端到端指标（方案A与B共享）。}
+完整pipeline的\textbf{修复成功率}（Fix Rate）——即经过最多$K=5$轮迭代后，修复结果在视觉上与参考截图一致的样本比例；以及\textbf{平均迭代轮数}——反映系统修复问题所需的计算开销。Fix Rate的"视觉一致"判定采用双重条件：SSIM高于阈值$\tau_s$且CLIP Score高于阈值$\tau_c$（具体阈值将在预实验中校准）。
+
+\subsection{研究问题与实验配置}
+
+% 五组RQ对应方案A/B的对比以及各核心设计决策的消融
+我们通过以下五组实验回答对应的研究问题，所有实验在同一测试集上进行：
+
+\textbf{RQ1（整体有效性）}：VisualFix相对于通用大模型直接修复的提升幅度如何？
+\begin{itemize}
+    \item 基线：GPT-4o / Claude直接以\textit{(有缺陷代码, 参考截图)}为输入，端到端输出修复后代码（不含闭环验证）；
+    \item 对比：VisualFix方案B完整pipeline。
+\end{itemize}
+
+\textbf{RQ2（Pipeline结构的价值）}：显式的"分层定位$\to$修复"分解相比端到端修复能带来多少提升？
+\begin{itemize}
+    \item 基线：方案A（微调VLM端到端修复 + 闭环验证）；
+    \item 对比：方案B（微调VLM分层定位 + 微调VLM修复 + 闭环验证）。
+\end{itemize}
+
+\textbf{RQ3（领域微调的价值）}：在相同方案下，LoRA微调相比零样本能带来多少提升？
+\begin{itemize}
+    \item 基线：通用Qwen2.5-VL-7B（不微调）+ 方案B pipeline；
+    \item 对比：微调后的Qwen2.5-VL-7B + 方案B pipeline。
+\end{itemize}
+
+\textbf{RQ4（闭环迭代的价值）}：推理时闭环验证相比单次前向的收益是多少？
+\begin{itemize}
+    \item 基线：方案B但限制迭代轮数$K=1$（等价于开环）；
+    \item 对比：方案B完整闭环，$K=5$。
+\end{itemize}
+
+\textbf{RQ5（确定性溯源的价值）}：颜色编码DOM层级遍历相比让模型直接从代码中推理目标元素，精度提升多少？
+\begin{itemize}
+    \item 基线：将完整HTML代码与错误截图一同送入VLM，让模型直接输出"问题出在哪个元素的哪个CSS属性"；
+    \item 对比：方案B的颜色编码分层定位模块。
+\end{itemize}
+
+另外，我们将\textbf{传统像素级回归测试工具}（Pixelmatch + 基于规则的启发式修复）作为非AI基线，纳入RQ1的对比，以回答"AI方案相对于传统工具的必要性"。
+
+\subsection{评测数据集}
+
+% 与第4节数据来源保持一致
+实验将在第\ref{sec:data}节定义的三类测试集上进行：（1）\textbf{合成同分布测试集}（约2000条）用于获取稳定的量化指标；（2）\textbf{Design2Code衍生测试集}（约500条，更复杂的真实网页）用于检验系统在更具挑战性场景下的表现；（3）\textbf{SWE-bench Multimodal CSS子集}（数十条真实GitHub issue）用于验证从合成数据到真实bug的泛化能力。三组测试集的结果对比本身即可回答泛化性问题。
+
+\subsection{定性分析计划}
+
+除了量化指标，我们还将对典型案例进行定性分析：（1）\textbf{成功案例}展示系统在不同错误类型上的修复过程，特别是分层定位的逐层缩小行为与闭环迭代的自我纠错过程，作为Demo和最终报告的图示材料；（2）\textbf{失败案例}分析包括定位偏差、错误分类、修复失效等情况的归因，识别系统能力边界并指导未来改进方向。
+
+%=============================================================================
+% 第6节：方案可行性论证
+%=============================================================================
+
+\section{方案可行性论证}
+\label{sec:feasibility}
+
+本节从硬件算力、工具链成熟度、团队能力匹配与主要风险应对四个维度系统论证VisualFix方案的可行性。
+
+\subsection{硬件与算力可行性}
+
+课程要求团队自行申请算力资源。本项目计划使用\textbf{AutoDL云平台}作为主要算力来源——该平台提供RTX 4090（24GB）按量计费服务，学生认证后约1.5元/小时，支持随时开关机且关机期间保留数据盘，无需担心环境迁移问题。本项目预估总计需要约140小时GPU时间，总算力成本约210元，在预算范围内。本项目的所有计算需求均可在上述资源范围内完成：
+
+\begin{itemize}
+    \item \textbf{微调阶段}：Qwen2.5-VL-7B配合LoRA微调，在低秩$r=8$、$\alpha=16$的设置下，可训练参数量约为原模型的0.5\%，总显存占用约16--18GB（4-bit量化加载后更低），单卡完全可承载。类似规模的微调任务（如LLaVA-7B LoRA）的成熟经验已广泛验证。
+    \item \textbf{推理阶段}：单次前向推理（含图像编码）显存峰值约12GB，同一GPU上可同时容纳模型与Playwright渲染环境。
+    \item \textbf{数据生成阶段}：完全CPU驱动（Playwright渲染 + Python脚本注入缺陷），不占用GPU资源，可与训练并行。
+\end{itemize}
+
+\subsection{工具链成熟度}
+
+VisualFix涉及的所有组件均为成熟开源方案，不存在需要自行实现的底层技术：
+
+\begin{itemize}
+    \item \textbf{Playwright}：Microsoft维护的浏览器自动化工具，支持Chromium/Firefox/WebKit，提供完整的DOM查询API与坐标提取能力，Python SDK稳定易用；
+    \item \textbf{Qwen2.5-VL}：阿里2025年发布的开源VLM，HuggingFace与ModelScope均提供完整的模型权重、tokenizer和transformers集成；
+    \item \textbf{LoRA微调}：通过\texttt{peft}库实现，与\texttt{transformers}无缝集成，配置简单；
+    \item \textbf{React（搭配 Vite）}：JavaScript/TypeScript 的声明式 UI 库，组件化设计，虚拟 DOM 保证高性能；
+    \item \textbf{公开数据集}：WebSight、Design2Code均已在HuggingFace公开发布，直接下载即可使用；SWE-bench Multimodal同样公开可得。
+\end{itemize}
+
+\subsection{团队能力与分工可行性}
+
+本项目的技能需求集中在\textbf{Python工程与多模态模型微调}两个方面，团队现有能力完全覆盖：
+
+\begin{itemize}
+    \item 本项目不要求团队具备工业级前端开发经验——系统处理的HTML/CSS代码来自公开数据集，团队只需掌握基础CSS概念（盒模型、flexbox、常见属性），这些知识通过MDN文档一至两天即可掌握；
+    \item 核心实现工作（Pipeline搭建、Playwright自动化、VLM微调）均为标准Python开发任务；
+    \item 三人团队可按"模型与微调 / 系统集成与前端 / 数据构造与评测"三线并行，减少相互依赖，提高开发效率。
+\end{itemize}
+
+\subsection{先例支撑}
+
+% 把related work反过来用——每篇工作都是"可行性的实证"
+我们的技术方案的每一个关键环节均有近期工作的实证支撑：
+
+\begin{itemize}
+    \item VLM在UI视觉理解与缺陷检测上的有效性已由Macklon等~\cite{macklon2025}、Minuku~\cite{minuku2025}验证；
+    \item 基于VLM的前端代码修正可行性已由UI2CODEN~\cite{ui2coden2025}、ReLook~\cite{relook2025}在更宏大的场景下验证；
+    \item VLM在GUI元素精确定位上的能力已由SeeClick~\cite{cheng2024seeclick}、R-VLM~\cite{park2025rvlm}在大规模benchmark上验证；
+    \item 多模态视觉-代码对齐的工程可行性已由GALA~\cite{liu2026gala}在SWE-bench Multimodal上验证。
+\end{itemize}
+
+VisualFix的独特贡献在于将这些已被验证的能力在\textbf{单页面CSS缺陷}这一垂直场景中组合为完整的、带确定性溯源与推理时闭环的pipeline，而不是在任何单一环节挑战技术前沿。这种"组合式创新"的难度显著低于"单点突破"，可行性风险较小。
+
+\subsection{主要风险与应对策略}
+
+\paragraph{风险一：微调效果不达预期。}
+若LoRA微调后的Qwen2.5-VL-7B在异常定位任务上的IoU仍显著低于可用阈值，应对方案包括：（1）提升训练数据质量，增加困难样本比例；（2）尝试偏好学习（DPO）作为补充训练阶段；（3）退而使用更强的闭源模型（如GPT-4o）作为pipeline中的VLM组件——此时系统作为"推理框架"的价值仍然成立，仅损失"开源小模型可用"这一卖点。
+
+\paragraph{风险二：颜色编码溯源在极复杂页面上失效。}
+若页面DOM元素数量极大导致分层遍历耗时过长或VLM指认混乱，可采用备选策略：（1）仅对VLM预测的异常区域半径内的元素加框，限制每层候选集大小；（2）在复杂页面上fallback到R-VLM式的zoom-in+模型自选区域方案。
+
+\paragraph{风险三：合成数据到真实bug的迁移效果差。}
+这实际上不构成失败风险——即使合成训练的模型在真实数据上表现差距较大，这一结果本身即为有意义的实验结论，可写入最终报告的"局限性与未来工作"部分。
+
+综上，VisualFix方案在硬件、工具、技能、先例四个维度均具备充分的可行性基础，主要风险均有明确的应对路径。
+
+%=============================================================================
+% 第7节：工作规划
+%=============================================================================
+
+\section{工作规划}
+\label{sec:schedule}
+
+\subsection{团队分工}
+
+考虑到本项目三条主要工作线——数据构造、模型微调、系统集成——工作量与时序都存在差异，我们采取\textbf{三线并行}的分工方式，每位成员承担一条主线并在后期协作完成实验与演示：
+
+\begin{itemize}
+    \item \textbf{成员A：数据与评测}——负责下载基座数据集、实现程序化缺陷注入算子、批量构造训练集与测试集；项目后期承担评测脚本的执行与结果分析；
+    \item \textbf{成员B：模型微调}——负责算力环境搭建（AutoDL云平台）、LoRA微调流程实现、超参调优与推理部署；为系统集成线提供可调用的模型接口；
+    \item \textbf{成员C：系统集成与前端}——负责pipeline各模块的Python实现（渲染引擎、分层定位等确定性工程模块）、模型接口集成、React交互界面开发、Demo视频录制。
+\end{itemize}
+
+% 分层定位模块不依赖模型，可由成员C在微调完成前独立开发
+其中，分层定位模块中的确定性工程部分（颜色编码注入、DOM坐标提取、颜色查表）不依赖模型，天然适合由成员C在微调进展之前独立开发。实验设计（即第\ref{sec:experiment}节定义的五组RQ）的脚本框架由成员A主导、B与C协助，可在数据与模型就绪前提前编写完成，一旦组件齐备即可立即投入实验执行。
+
+\subsection{时间规划}
+
+项目时间跨度从第8周至第17周共约10周。关键里程碑与任务分配如表\ref{tab:schedule}所示。
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{VisualFix项目工作时间表}
+    \label{tab:schedule}
+    \begin{tabular}{@{}p{1.3cm}p{3.5cm}p{3.5cm}p{4cm}@{}}
+    \toprule
+    \textbf{周次} & \textbf{成员A (数据)} & \textbf{成员B (模型)} & \textbf{成员C (系统)} \\
+    \midrule
+    第8周 & 下载基座数据集，调研注入策略 & AutoDL环境搭建，跑通Qwen2.5-VL零样本推理 & 搭建pipeline骨架，实现Playwright渲染与DOM坐标提取 \\
+    \addlinespace
+    第9周 & 实现四类缺陷注入算子，构造1000条样本小集 & 搭建LoRA微调框架，小样本跑通训练 & 实现颜色编码分层定位模块；\textbf{开题报告}定稿与展示 \\
+    \addlinespace
+    第10--11周 & 扩展至完整训练集（约$10^4$条）与测试集 & 基于完整数据进行正式LoRA微调，探索超参 & 集成模型接口，打通端到端pipeline（最小可行版） \\
+    \addlinespace
+    第12--13周 & 构建Design2Code衍生与SWE-bench CSS子集 & 微调模型交付，协助推理性能优化 & 开发React交互界面，调试pipeline稳定性 \\
+    \addlinespace
+    第14--15周 & 执行五组RQ实验与消融分析 & 配合执行对照组实验，校准评测阈值 & 持续优化pipeline，定性案例收集 \\
+    \addlinespace
+    第16周 & 整理定量结果与图表 & 整理模型相关结果 & 录制Demo视频，准备答辩演示 \\
+    \addlinespace
+    第17周 & \multicolumn{3}{c}{最终报告定稿，\textbf{期末答辩}} \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{关键里程碑}
+
+\begin{itemize}
+    \item \textbf{M1（第9周末）}：开题报告通过；数据注入脚本、模型零样本推理、Pipeline骨架三条线分别打通各自的"最小可行版本"；
+    \item \textbf{M2（第11周末）}：端到端pipeline首次可完整运行（即使效果未达预期）；首个完整训练集就绪；首轮LoRA微调完成；
+    \item \textbf{M3（第13周末）}：所有pipeline模块稳定；完整模型交付；主实验开始执行；
+    \item \textbf{M4（第15周末）}：所有实验完成，结果整理入库；开始最终报告撰写与Demo视频制作；
+    \item \textbf{M5（第17周）}：期末答辩与项目验收。
+\end{itemize}
+
+\subsection{风险缓冲}
+
+% 与第6节风险应对互为补充：第6节说"技术上怎么应对"，本节说"时间上怎么应对"
+时间规划中预留了两周的机动时间（第14--15周）用于应对以下潜在延期：模型微调效果不达预期需要额外迭代、真实世界测试集的数据清洗超出预估工作量、pipeline在复杂页面上出现稳定性问题。此外，第\ref{sec:feasibility}节中列出的主要风险均有对应的备选方案，可在必要时启用以保证按时交付。
+
+%=============================================================================
+% 参考文献
+% TODO: 补全以下bib条目的完整作者信息（当前部分条目作者不完整）
+%=============================================================================
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

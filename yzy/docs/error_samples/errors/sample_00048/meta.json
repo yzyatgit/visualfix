@@ -1,0 +1,45 @@
+{
+  "sample_idx": 48,
+  "stages": {
+    "outline": {
+      "raw": [
+        1280,
+        1863
+      ],
+      "padded": [
+        1280,
+        1863
+      ],
+      "resized": [
+        1280,
+        1863
+      ]
+    },
+    "refer": {
+      "raw": [
+        1280,
+        1863
+      ],
+      "padded": [
+        1280,
+        1863
+      ],
+      "resized": [
+        1280,
+        1863
+      ]
+    }
+  },
+  "meta": {
+    "depth": 0,
+    "propagation": "self",
+    "n_colours": 7,
+    "colour_map": "{\"green\": \"div:nth-child(5)\", \"orange\": \"div:nth-child(6)\", \"blue\": \"div:nth-child(4)\", \"purple\": \"#footer\", \"cyan\": \"div:nth-child(2)\", \"yellow\": \"#totop001\", \"red\": \"div:nth-child(3)\"}",
+    "source": "/root/autodl-tmp/zbr/dataset-b2/validation/part_00.parquet",
+    "gold_colour": "cyan",
+    "pred_colour": "none",
+    "gold_drill": "container",
+    "pred_drill": "abort",
+    "error_kind": "both_wrong"
+  }
+}

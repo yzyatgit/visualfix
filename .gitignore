@@ -1,0 +1,74 @@
+# ========== Secrets（切勿提交）==========
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+**/secrets/
+
+# ========== Python ==========
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# ========== Node / 前端 ==========
+node_modules/
+dist/
+build/
+.npm/
+*.tsbuildinfo
+
+# ========== 模型权重与大数据（体积过大，请见 README 下载说明）==========
+ori_model/
+**/checkpoint-*/
+**/lora_adapter/
+finetuned_models/slot_*/
+outputs/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+autodl-tmp/
+dataset-b*/
+dataset-ori/
+*.parquet
+*.tar.gz
+*.zip
+
+# ========== LaTeX 编译中间文件（保留 main.pdf）==========
+docs/course_report/*.aux
+docs/course_report/*.log
+docs/course_report/*.out
+docs/course_report/*.toc
+docs/course_report/*.fls
+docs/course_report/*.fdb_latexmk
+docs/course_report/*.synctex.gz
+docs/course_report/*.bbl
+docs/course_report/*.blg
+
+# ========== IDE / 系统 ==========
+.cursor/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ========== 内部运维脚本（含云主机地址，不公开）==========
+**/sync_from_server.ps1
+**/SYNC_TO_LOCAL.md
+yzy/docs/main.tex
+
+*.log
+*.pid
+pip_torch_install.*
+5090_patch.b64

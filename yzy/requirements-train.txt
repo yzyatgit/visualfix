@@ -1,0 +1,12 @@
+transformers>=4.51.0
+peft>=0.14.0
+accelerate>=1.0.0
+datasets>=3.0.0
+trl>=0.20.0
+sentencepiece>=0.2.0
+pillow>=10.0.0
+safetensors>=0.4.0
+pyarrow>=14.0.0
+tensorboard>=2.14.0
+wandb>=0.16.0
+bitsandbytes>=0.43.0

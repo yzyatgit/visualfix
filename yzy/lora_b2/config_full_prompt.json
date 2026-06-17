@@ -1,0 +1,4 @@
+{
+  "_comment": "实验用：将 colour-map / parent-selector / depth 一并喂入 prompt。复制为 config.json 或 --config 指定。",
+  "b2_prompt_mode": "full"
+}

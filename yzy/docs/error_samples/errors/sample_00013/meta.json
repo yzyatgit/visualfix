@@ -1,0 +1,45 @@
+{
+  "sample_idx": 13,
+  "stages": {
+    "outline": {
+      "raw": [
+        1344,
+        1762
+      ],
+      "padded": [
+        1344,
+        1762
+      ],
+      "resized": [
+        1344,
+        1762
+      ]
+    },
+    "refer": {
+      "raw": [
+        1280,
+        1802
+      ],
+      "padded": [
+        1280,
+        1802
+      ],
+      "resized": [
+        1280,
+        1802
+      ]
+    }
+  },
+  "meta": {
+    "depth": 0,
+    "propagation": "children",
+    "n_colours": 2,
+    "colour_map": "{\"blue\": \"a:nth-child(1)\", \"red\": \"div:nth-child(2)\"}",
+    "source": "/root/autodl-tmp/zbr/dataset-b2/validation/part_00.parquet",
+    "gold_colour": "red",
+    "pred_colour": "red",
+    "gold_drill": "container",
+    "pred_drill": "child",
+    "error_kind": "drill_only"
+  }
+}

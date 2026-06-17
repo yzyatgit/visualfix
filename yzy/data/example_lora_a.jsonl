@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "请用一句话描述输入图像。"}, {"role": "assistant", "content": "这是一张极小的纯色测试图，用于校验多模态 JSONL 与路径加载。"}], "images": ["/root/yzy/data/assets/1x1.png"]}

@@ -1,0 +1,51 @@
+\begin{thebibliography}{10}
+
+\bibitem{si2024design2code}
+C.~Si {\em et~al.}, ``Design2code: How far are we from automating front-end
+  engineering?,'' {\em arXiv preprint arXiv:2403.03163}, 2024.
+
+\bibitem{liu2026gala}
+A.~Liu {\em et~al.}, ``Gala: Graph alignment for multimodal automatic program
+  repair,'' {\em arXiv preprint}, 2026.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{cheng2024seeclick}
+X.~Cheng {\em et~al.}, ``Seeclick: Gui grounding for visual gui agents,'' {\em
+  arXiv preprint arXiv:2401.14295}, 2024.
+
+\bibitem{park2025rvlm}
+A.~Park {\em et~al.}, ``R-vlm: Region-based vlm for gui grounding,'' {\em arXiv
+  preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{macklon2025}
+T.~Macklon {\em et~al.}, ``Detecting visual bugs in html5 canvas applications
+  with vlms,'' {\em arXiv preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{ui2coden2025}
+Anonymous, ``Ui2coden: A comprehensive framework for interactive ui-to-code
+  generation,'' {\em arXiv preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{relook2025}
+Anonymous, ``Relook: Vision rl for ui code generation,'' {\em arXiv preprint},
+  2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{vincicoder2025}
+Anonymous, ``Vincicoder: Visual reward for code generation,'' {\em arXiv
+  preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{minuku2025}
+Anonymous, ``Minuku: Learning expected ui appearance for defect detection,''
+  {\em arXiv preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\bibitem{aiscientistv2}
+Anonymous, ``The ai scientist-v2: Workshop on autonomous research,'' {\em arXiv
+  preprint}, 2025.
+\newblock As cited in VisualFix proposal.
+
+\end{thebibliography}
